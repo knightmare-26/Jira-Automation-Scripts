@@ -932,7 +932,7 @@ function mergeTab(keys, resultsHost) {
         if (!succeeded.length) return null;
         state.lastRenames = [{ from, to }];
         m.from = "";
-        names = versionIndex(state.jira.peekVersions(keys).byKey, keys);
+        names = versionIndex(state.jira.peekVersions(keys).byKey, keys, (v) => !v.archived);
         options(fromSel, m.from, "Version to merge…");
         sync();
         return h("div", { class: "notice notice-info" },
@@ -950,7 +950,7 @@ function mergeTab(keys, resultsHost) {
   return {
     el,
     refresh(byKey) {
-      names = versionIndex(byKey, keys);
+      names = versionIndex(byKey, keys, (v) => !v.archived); // archived versions can't be merged here
       options(fromSel, m.from, "Version to merge…");
       options(toSel, m.to, "Merge into…");
       sync();

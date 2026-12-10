@@ -68,6 +68,16 @@ test("planMerge merges per project and skips projects missing the target", () =>
   assert.ok(!steps.some((s) => s.key === "CAS"), "nothing to merge where A doesn't exist");
 });
 
+test("planMerge never touches archived versions", () => {
+  const data = {
+    AL: [{ id: "1", name: "A", archived: true }, { id: "2", name: "B" }],
+    TLS: [{ id: "3", name: "A" }, { id: "4", name: "B", archived: true }],
+  };
+  const steps = planMerge(data, ["AL", "TLS"], "A", "B");
+  assert.deepEqual(steps.map((s) => s.skip), ['"A" is archived', '"B" is archived']);
+  assert.ok(steps.every((s) => !s.request));
+});
+
 test("versionIndex groups names across projects in natural order", () => {
   const idx = versionIndex(byKey, keys, (v) => !v.released);
   assert.deepEqual(idx, [{ name: "Train1", keys: ["AL"] }, { name: "Train10", keys: ["TLS"] }]);
