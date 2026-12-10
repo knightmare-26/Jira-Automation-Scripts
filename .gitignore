@@ -2,3 +2,5 @@ jira_automation_runs.log
 .DS_Store
 __pycache__/
 *.log
+web/js/config.js
+node_modules/

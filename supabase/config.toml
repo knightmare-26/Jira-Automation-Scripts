@@ -1,0 +1,4 @@
+# Only the settings this repo needs; `supabase functions deploy` reads them.
+[functions.jira-proxy]
+# The function checks logins itself: guests, sign-in and sign-up have no login yet.
+verify_jwt = false
