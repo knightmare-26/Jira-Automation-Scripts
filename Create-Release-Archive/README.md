@@ -1,5 +1,7 @@
 # Jira Version Manager
 
+> **Legacy.** This Streamlit app is being replaced by the GitHub Pages site in `web/` (see the repository README). It keeps working until the switch-over.
+
 A web-based tool to manage Jira fix versions across multiple projects.
 
 ## 🚀 Features

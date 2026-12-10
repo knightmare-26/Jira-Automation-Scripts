@@ -1,0 +1,9 @@
+{
+  "name": "jira-version-manager",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs && node tests/e2e.mjs && node tests/e2e-auth.mjs",
+    "serve": "python3 -m http.server 8000 --directory web"
+  }
+}
