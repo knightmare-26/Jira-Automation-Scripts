@@ -1,0 +1,78 @@
+name: Keep Supabase awake
+
+# Free Supabase projects pause after 7 days without activity. Every 3 days this:
+#   1. asks Supabase for the project's status, and restores it ONLY if it is paused (INACTIVE);
+#   2. makes one tiny database read through the Edge Function, so the project isn't idle.
+# A healthy project is never restarted.
+on:
+  schedule:
+    - cron: "23 7 */3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write # to keep this schedule switched on (see the last step)
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Restore the project if it is paused
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ] || [ -z "$PROJECT_REF" ]; then
+            echo "::error::Set the SUPABASE_ACCESS_TOKEN secret and the SUPABASE_PROJECT_REF variable."; exit 1
+          fi
+          PROJECT_REF="${PROJECT_REF%/}"; PROJECT_REF="${PROJECT_REF##*/}"   # a dashboard URL works too
+          api="https://api.supabase.com/v1/projects/$PROJECT_REF"
+          status() { curl -fsS --retry 3 -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" "$api" | jq -r .status; }
+
+          s="$(status)"
+          echo "Project status: $s"
+          if [ "$s" = "INACTIVE" ]; then
+            echo "The project is paused: restoring it."
+            curl -fsS -X POST -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" "$api/restore" > /dev/null
+          fi
+          # Wait (up to ~10 minutes) for a restore, or a restart already in progress, to finish.
+          for _ in $(seq 1 40); do
+            [ "$s" = "ACTIVE_HEALTHY" ] && break
+            sleep 15
+            s="$(status)"
+            echo "  … $s"
+          done
+          if [ "$s" != "ACTIVE_HEALTHY" ]; then
+            echo "::error::Project is $s, not ACTIVE_HEALTHY. Check the Supabase dashboard."; exit 1
+          fi
+
+      - name: Touch the database
+        env:
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          # The health action reads one row from the database: enough to count as activity.
+          for attempt in 1 2 3 4 5 6; do
+            body="$(curl -sS --max-time 30 -X POST "${SUPABASE_URL%/}/functions/v1/jira-proxy" \
+              -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+              -H "Content-Type: application/json" -d '{"action":"health"}' || true)"
+            if [ "$(echo "$body" | jq -r '.database // empty' 2>/dev/null)" = "ready" ]; then
+              echo "Database answered."; exit 0
+            fi
+            echo "Not ready yet (attempt $attempt); retrying in 20s."
+            sleep 20
+          done
+          echo "::error::The database didn't answer the health check."; exit 1
+
+      - name: Keep this schedule switched on
+        # GitHub turns off scheduled workflows after 60 days without commits; re-enabling is a no-op otherwise.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/supabase-keepalive.yml/enable" || echo "::warning::Couldn't re-enable the schedule."

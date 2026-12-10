@@ -58,8 +58,17 @@ export function createApi(config) {
   return {
     supabase,
 
-    async health() {
-      return call("health", {}, { timeout: 15_000 });
+    /**
+     * Is the database up right now? Used before showing "waking up": a failed request alone
+     * doesn't mean the project is paused (it could be the network or Jira).
+     */
+    async isDatabaseUp() {
+      try {
+        const res = await call("health", {}, { timeout: 10_000 });
+        return res?.database === "ready";
+      } catch {
+        return false;
+      }
     },
 
     // ------------------------------------------------------------ auth
@@ -159,22 +168,34 @@ export function createApi(config) {
     /** creds: undefined = the user's saved credentials; an object = use these (guests, testing). */
     async jira(method, path, { query, body, creds } = {}) {
       const res = await call("jira", { method, path, query, body, creds });
-      if (!res.ok) {
-        const d = res.data || {};
-        const detail =
-          (d.errorMessages && d.errorMessages.join(" ")) ||
-          (d.errors && Object.values(d.errors).join(" ")) ||
-          d.message ||
-          "";
-        const hint =
-          res.status === 401 ? "Jira rejected the email/API token." :
-          res.status === 403 ? "Your Jira account isn't allowed to do this." :
-          res.status === 404 ? "Not found in Jira." : `Jira error ${res.status}.`;
-        throw new ApiError(detail ? `${hint} ${detail}` : hint, { status: res.status });
-      }
+      if (!res.ok) throw jiraError(res);
       return res.data;
     },
+
+    /**
+     * Several Jira requests in one round trip. Returns one entry per request, in order:
+     * { ok: true, data } or { ok: false, error: ApiError }. Only the whole call failing throws.
+     */
+    async jiraBatch(requests, { creds } = {}) {
+      const { results } = await call("jira_batch", { requests, creds }, { timeout: 60_000 });
+      return results.map((r) => (r.ok ? { ok: true, data: r.data } : { ok: false, error: jiraError(r) }));
+    },
   };
+}
+
+function jiraError(res) {
+  const d = res.data || {};
+  const detail =
+    (d.errorMessages && d.errorMessages.join(" ")) ||
+    (d.errors && Object.values(d.errors).join(" ")) ||
+    d.message ||
+    "";
+  const hint =
+    res.status === 401 ? "Jira rejected the email/API token." :
+    res.status === 403 ? "Your Jira account isn't allowed to do this." :
+    res.status === 404 ? "Not found in Jira." :
+    res.status >= 500 ? "" : `Jira error ${res.status}.`;
+  return new ApiError([hint, detail].filter(Boolean).join(" ") || `Jira error ${res.status}.`, { status: res.status });
 }
 
 function dbError(error) {

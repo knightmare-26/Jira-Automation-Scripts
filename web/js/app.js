@@ -1,70 +1,11 @@
 import { createApi, ApiError } from "./api.js";
-import { createJira } from "./jira.js";
+import { createJira, VERSIONS_MAX_AGE_MS } from "./jira.js";
 import { applyMappings } from "./jql.js";
-
-// ====================================================================== tiny DOM helpers
-
-function h(tag, attrs = {}, ...children) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs || {})) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v);
-    else if (k === "class") el.className = v;
-    else if (k === "value") el.value = v;
-    else if (k === "checked") el.checked = !!v;
-    else if (v === true) el.setAttribute(k, "");
-    else el.setAttribute(k, v);
-  }
-  for (const c of children.flat(Infinity)) {
-    if (c === null || c === undefined || c === false) continue;
-    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
-  }
-  return el;
-}
-const $ = (sel, root = document) => root.querySelector(sel);
-// replaceChildren() would print "null" for empty slots: skip them.
-const put = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
-const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
-const splitList = (s) => [...new Set(String(s || "").split(",").map((x) => x.trim()).filter(Boolean))];
-
-function notice(kind, ...content) {
-  return h("div", { class: `notice notice-${kind}`, role: kind === "error" ? "alert" : "status" }, ...content);
-}
-
-function busy(button, label) {
-  const old = button.textContent;
-  button.disabled = true;
-  button.textContent = label;
-  return () => {
-    button.disabled = false;
-    button.textContent = old;
-  };
-}
-
-// Per-item log for batch actions, with an honest summary at the end.
-function resultsPanel(title) {
-  const counts = { ok: 0, skip: 0, fail: 0 };
-  const list = h("ul", { class: "results-list" });
-  const summary = h("p", { class: "results-summary" }, "Working…");
-  const el = h("section", { class: "results card", "aria-live": "polite" }, h("h3", {}, title), summary, list);
-  return {
-    el,
-    add(status, text) {
-      counts[status]++;
-      const icon = { ok: "✓", skip: "–", fail: "✕" }[status];
-      list.append(h("li", { class: `r-${status}` }, h("span", { class: "r-icon", "aria-hidden": "true" }, icon), text));
-    },
-    done() {
-      const parts = [];
-      if (counts.ok) parts.push(`${counts.ok} done`);
-      if (counts.skip) parts.push(`${counts.skip} skipped`);
-      if (counts.fail) parts.push(`${counts.fail} failed`);
-      summary.textContent = parts.join(" · ") || "Nothing to do.";
-      summary.className = `results-summary ${counts.fail ? "has-fail" : "all-ok"}`;
-      return counts;
-    },
-  };
-}
+import { planCreate, planStatus, planRename, versionIndex } from "./plan.js";
+import {
+  h, put, $, plural, splitList, ago, notice, field, tabBar, busy,
+  dialog, confirmDialog, promptDialog, toast, progressPanel,
+} from "./ui.js";
 
 // ====================================================================== state
 
@@ -75,58 +16,59 @@ const state = {
   guest: false,
   creds: { base_url: "", email: "", has_token: false, token: "" },
   connected: false,
-  allProjects: null, // [{ key, name }] from Jira
-  managed: [],
-  shortcuts: {},
+  projects: null, // [{ key, name }] — every Jira project you can see (cached in localStorage)
+  managed: [], // the workspace: project keys you work with
+  shortcuts: {}, // saved selections: name -> { projects, versions }
   selected: new Set(),
-  prefillVersions: [],
-  lastRenames: [],
+  lastRenames: [], // [{ from, to }] handed from Rename to Filters
+  filters: null, // your Jira filters, loaded once per visit
+  // per-page UI state, kept across re-renders and background refreshes
   versionsTab: "create",
-  showReleased: false,
+  create: { names: "", start: "", release: "" },
+  status: { released: false, search: "", picked: new Set() },
+  renames: [{ from: "", to: "" }],
 };
 
 const app = () => $("#app");
-const selectedKey = () => (state.guest ? "jvm:selected:guest" : `jvm:selected:${state.user?.id}`);
+const selectedKey = () => `jvm:selected:${state.guest ? "guest" : state.user?.id}`;
 const saveSelected = () => localStorage.setItem(selectedKey(), JSON.stringify([...state.selected]));
-const workspace = () => (state.allProjects || []).filter((p) => state.managed.includes(p.key));
 const selectedList = () => [...state.selected].filter((k) => state.managed.includes(k)).sort();
+const projectName = (key) => state.projects?.find((p) => p.key === key)?.name || "";
+const stamp = () => new Date().toISOString().replace("T", " ").slice(0, 16) + " UTC";
+const today = () => new Date().toISOString().slice(0, 10);
+const note = (what) => `${what}${state.creds.email ? ` by ${state.creds.email}` : ""} on ${stamp()}.`;
 
-function guestCreds() {
-  return state.guest ? { base_url: state.creds.base_url, email: state.creds.email, token: state.creds.token } : undefined;
-}
+// ====================================================================== waking up a paused database
 
-// ====================================================================== waking-up banner
-
-// One shared wait: every call that found the database asleep waits for the same retry tick
-// (the "Retry now" button or 15 seconds), so nested calls can't cancel each other.
+// Free Supabase projects pause after a quiet week. A failed request alone doesn't prove that
+// (the network or Jira could be at fault), so we ask the server's health check first, and only
+// show the banner and keep retrying when the database really isn't answering.
 let wakeWait = null;
 function waitForWake() {
-  if (wakeWait) return wakeWait.promise;
-  let resolve;
-  const promise = new Promise((r) => (resolve = r));
-  const timer = setTimeout(() => fire(), 15_000);
-  const fire = () => {
-    clearTimeout(timer);
-    wakeWait = null;
-    resolve();
-  };
-  wakeWait = { promise };
-  const banner = $("#banner");
-  banner.hidden = false;
-  put(banner,
-    h("strong", {}, "Waking up the database… "),
-    "It pauses after a quiet week and takes 1–2 minutes to come back. This page retries on its own. ",
-    h("button", { class: "link", onclick: fire }, "Retry now"),
-  );
-  return promise;
+  if (wakeWait) return wakeWait;
+  wakeWait = new Promise((resolve) => {
+    const fire = () => {
+      clearTimeout(timer);
+      wakeWait = null;
+      resolve();
+    };
+    const timer = setTimeout(fire, 15_000);
+    const banner = $("#banner");
+    banner.hidden = false;
+    put(banner,
+      h("strong", {}, "The database isn't answering. "),
+      "It's probably paused or restarting (free projects sleep after a quiet week). This page keeps retrying. ",
+      h("button", { class: "link", onclick: fire }, "Retry now"),
+    );
+  });
+  return wakeWait;
 }
 function hideWaking() {
   if (!wakeWait) $("#banner").hidden = true;
 }
 
-// Run fn; while Supabase looks paused, show the banner and retry until it answers.
-// Resolves with fn's result; other errors are thrown as usual.
 async function withWake(fn) {
+  let retriedAfterWake = false;
   for (;;) {
     try {
       const result = await fn();
@@ -134,6 +76,16 @@ async function withWake(fn) {
       return result;
     } catch (e) {
       if (!(e instanceof ApiError && e.waking)) throw e;
+      if (await state.api.isDatabaseUp()) {
+        // Database is fine. Right after a wake-up, give the request one more go; otherwise it's a
+        // plain error (slow network, Jira timing out…), not a pause.
+        if (wakeWait === null && !retriedAfterWake && !$("#banner").hidden) {
+          retriedAfterWake = true;
+          continue;
+        }
+        hideWaking();
+        throw new ApiError(e.message, { status: e.status });
+      }
       await waitForWake();
     }
   }
@@ -152,7 +104,11 @@ async function init() {
     return renderSetupNeeded();
   }
   state.api = createApi(config);
-  state.jira = createJira(state.api, guestCreds, () => state.creds.email);
+  state.jira = createJira(state.api, {
+    creds: () => (state.guest ? { base_url: state.creds.base_url, email: state.creds.email, token: state.creds.token } : undefined),
+    cacheId: () => `${state.guest ? "guest" : state.user?.id}:${state.creds.base_url}`,
+    guard: withWake,
+  });
 
   state.api.onAuthChange((session) => {
     if (!session && state.user) {
@@ -160,7 +116,7 @@ async function init() {
       renderLanding();
     }
   });
-  window.addEventListener("hashchange", () => state.connected !== null && (state.user || state.guest) && route());
+  window.addEventListener("hashchange", () => (state.user || state.guest) && route());
 
   const session = await state.api.session();
   if (session) return enterUser(session);
@@ -171,7 +127,8 @@ async function init() {
 function resetState() {
   Object.assign(state, {
     user: null, guest: false, creds: { base_url: "", email: "", has_token: false, token: "" }, connected: false,
-    allProjects: null, managed: [], shortcuts: {}, selected: new Set(), prefillVersions: [], lastRenames: [],
+    projects: null, managed: [], shortcuts: {}, selected: new Set(), lastRenames: [], filters: null,
+    create: { names: "", start: "", release: "" }, status: { released: false, search: "", picked: new Set() }, renames: [{ from: "", to: "" }],
   });
   state.jira?.forgetAll();
   localStorage.removeItem("jvm:mode");
@@ -180,24 +137,23 @@ function resetState() {
 
 async function enterUser(session) {
   renderLoading("Loading your workspace…");
-  const ok = await withWake(async () => {
-    const [profile, settings, creds] = await Promise.all([
-      state.api.profile(session.user.id),
-      state.api.loadSettings(session.user.id),
-      state.api.getCredentials(),
-    ]);
-    state.guest = false;
-    state.user = { id: session.user.id, email: session.user.email, username: profile?.username || session.user.email };
-    state.managed = settings.managed;
-    state.shortcuts = settings.shortcuts;
-    state.creds = { ...creds, token: "" };
-    state.connected = !!(creds.base_url && creds.has_token);
-    return true;
-  }).catch((e) => {
-    renderFatal(e.message);
-    return false;
-  });
-  if (!ok) return;
+  try {
+    await withWake(async () => {
+      const [profile, settings, creds] = await Promise.all([
+        state.api.profile(session.user.id),
+        state.api.loadSettings(session.user.id),
+        state.api.getCredentials(),
+      ]);
+      state.guest = false;
+      state.user = { id: session.user.id, email: session.user.email, username: profile?.username || session.user.email };
+      state.managed = settings.managed;
+      state.shortcuts = settings.shortcuts;
+      state.creds = { ...creds, token: "" };
+      state.connected = !!(creds.base_url && creds.has_token);
+    });
+  } catch (e) {
+    return renderFatal(e.message);
+  }
   restoreSelected();
   afterLogin();
 }
@@ -224,20 +180,21 @@ function restoreSelected() {
 }
 
 function afterLogin() {
-  if (!location.hash || location.hash === "#/") location.hash = state.connected ? "#/projects" : "#/config";
+  state.projects = state.jira.cachedProjects()?.list || null;
+  if (!location.hash || location.hash === "#/") location.hash = state.connected ? "#/versions" : "#/config";
   route();
 }
 
+/** Every Jira project you can see. From the cache when there is one; refresh: true re-reads Jira. */
 async function ensureProjects({ refresh = false } = {}) {
-  if (state.allProjects && !refresh) return state.allProjects;
-  state.allProjects = await state.jira.projects();
-  return state.allProjects;
+  if (!state.projects || refresh) state.projects = await state.jira.projects();
+  return state.projects;
 }
 
 // ====================================================================== screens outside the app
 
 function renderSetupNeeded() {
-  put(app(), 
+  put(app(),
     h("main", { class: "center card narrow" },
       h("h1", {}, "🎯 Jira Version Manager"),
       notice("error", "This site isn't connected to Supabase yet."),
@@ -251,105 +208,86 @@ function renderLoading(text) {
 }
 
 function renderFatal(message) {
-  put(app(), 
+  put(app(),
     h("main", { class: "center card narrow" },
       notice("error", message || "Something went wrong."),
-      h("button", { class: "btn", onclick: () => location.reload() }, "Reload"),
-      " ",
-      h("button", { class: "btn btn-ghost", onclick: async () => { await state.api.signOut(); resetState(); renderLanding(); } }, "Sign out"),
+      h("div", { class: "row" },
+        h("button", { class: "btn", onclick: () => location.reload() }, "Reload"),
+        h("button", { class: "btn btn-ghost", onclick: signOut }, "Sign out"),
+      ),
     ),
   );
 }
 
+async function signOut() {
+  await state.api.signOut();
+  resetState();
+  renderLanding();
+}
+
 function renderLanding() {
   history.replaceState(null, "", location.pathname);
-  put(app(), 
+  put(app(),
     h("main", { class: "landing" },
       h("header", { class: "hero" },
         h("h1", {}, "🎯 Jira Version Manager"),
         h("p", { class: "lead" }, "Create, release, archive and rename fix versions across many Jira projects at once, and update the filters that use them."),
         h("div", { class: "cta" },
-          h("button", { class: "btn btn-primary btn-lg", onclick: () => renderAuth("signin") }, "🔐 Sign in"),
-          h("button", { class: "btn btn-lg", onclick: () => renderAuth("signup") }, "📝 Create an account"),
-          h("button", { class: "btn btn-ghost btn-lg", onclick: enterGuest }, "🚀 Try as a guest"),
+          h("button", { class: "btn btn-primary btn-lg", onclick: () => renderAuth("signin") }, "Sign in"),
+          h("button", { class: "btn btn-lg", onclick: () => renderAuth("signup") }, "Create an account"),
+          h("button", { class: "btn btn-ghost btn-lg", onclick: enterGuest }, "Try as a guest"),
         ),
         h("p", { class: "muted small" }, "Guest mode keeps your settings in this browser only; your API token is forgotten when you close the tab."),
       ),
-      h("section", { class: "grid-2" },
-        h("div", { class: "card" },
-          h("h2", {}, "What it does"),
-          h("ul", {},
-            h("li", {}, h("strong", {}, "Batch actions: "), "create, release, archive and rename versions in every selected project."),
-            h("li", {}, h("strong", {}, "Your workspace: "), "keep a list of the projects you work on."),
-            h("li", {}, h("strong", {}, "Shortcuts: "), "save project selections for one-click access."),
-            h("li", {}, h("strong", {}, "Filters: "), "swap old versions for new ones in saved filters' JQL, with a preview first."),
-          ),
-        ),
-        h("div", { class: "card" },
-          h("h2", {}, "Getting started"),
-          h("ol", {},
-            h("li", {}, "Sign in (or try as a guest)."),
-            h("li", {}, "Enter your Jira site, email and ", h("a", { href: "https://id.atlassian.com/manage-profile/security/api-tokens", target: "_blank", rel: "noopener" }, "API token"), "."),
-            h("li", {}, "Add projects to your workspace and pick the ones to work on."),
-            h("li", {}, "Run version actions across all of them."),
-          ),
-          h("p", { class: "muted small" }, "Your token is encrypted on the server and never sent back to the browser."),
-        ),
+      h("section", { class: "grid-3" },
+        h("div", { class: "card" }, h("h2", {}, "🚀 Batch actions"), h("p", {}, "Create, release, archive and rename versions in every selected project, with a preview before anything changes.")),
+        h("div", { class: "card" }, h("h2", {}, "📌 Saved selections"), h("p", {}, "Keep the projects you work on and switch between groups of them in one click.")),
+        h("div", { class: "card" }, h("h2", {}, "🔍 Filters follow"), h("p", {}, "After a rename, swap the old version for the new one in your saved filters' JQL.")),
       ),
+      h("p", { class: "muted small center-text" }, "Your Jira token is encrypted on the server and never sent back to the browser."),
     ),
   );
 }
 
 function renderAuth(mode) {
   const msg = h("div");
-  const signin = h("form", { class: "stack", onsubmit: async (e) => {
-      e.preventDefault();
-      const f = e.target;
-      const done = busy(f.querySelector("button[type=submit]"), "Signing in…");
-      put(msg, );
-      try {
-        await withWake(async () => {
-          await state.api.signIn(f.identifier.value.trim(), f.password.value);
-          await enterUser(await state.api.session());
-        });
-      } catch (err) {
-        put(msg, notice("error", err.message));
-      } finally {
-        done();
-      }
-    } },
+  const submit = (label, work) => async (e) => {
+    e.preventDefault();
+    const done = busy(e.target.querySelector("button[type=submit]"), label);
+    put(msg);
+    try {
+      await work(e.target);
+    } catch (err) {
+      put(msg, notice("error", err.message));
+    } finally {
+      done();
+    }
+  };
+  const signin = h("form", { class: "stack", onsubmit: submit("Signing in…", async (f) => {
+      await withWake(() => state.api.signIn(f.identifier.value.trim(), f.password.value));
+      await enterUser(await state.api.session());
+    }) },
     field("Username or email", h("input", { name: "identifier", autocomplete: "username", required: true })),
     field("Password", h("input", { name: "password", type: "password", autocomplete: "current-password", required: true })),
     h("button", { class: "btn btn-primary", type: "submit" }, "Sign in"),
   );
-  const signup = h("form", { class: "stack", onsubmit: async (e) => {
-      e.preventDefault();
-      const f = e.target;
-      put(msg, );
-      if (f.password.value !== f.confirm.value) return put(msg, notice("error", "Passwords don't match."));
-      const done = busy(f.querySelector("button[type=submit]"), "Creating account…");
-      try {
-        const result = await withWake(() => state.api.signUp(f.email.value.trim(), f.username.value.trim(), f.password.value));
-        if (result?.session) await enterUser(await state.api.session());
-        else if (result?.confirmEmail) put(msg, notice("ok", "Account created. Check your email for a confirmation link, then sign in."));
-      } catch (err) {
-        put(msg, notice("error", err.message));
-      } finally {
-        done();
-      }
-    } },
+  const signup = h("form", { class: "stack", onsubmit: submit("Creating account…", async (f) => {
+      if (f.password.value !== f.confirm.value) throw new Error("Passwords don't match.");
+      const result = await withWake(() => state.api.signUp(f.email.value.trim(), f.username.value.trim(), f.password.value));
+      if (result?.session) await enterUser(await state.api.session());
+      else if (result?.confirmEmail) put(msg, notice("ok", "Account created. Check your email for a confirmation link, then sign in."));
+    }) },
     field("Email", h("input", { name: "email", type: "email", autocomplete: "email", required: true })),
     field("Username", h("input", { name: "username", autocomplete: "username", required: true, pattern: "[A-Za-z0-9_.\\-]{3,32}", title: "3–32 letters, numbers, dots, dashes or underscores" })),
     field("Password", h("input", { name: "password", type: "password", autocomplete: "new-password", minlength: "8", required: true })),
     field("Confirm password", h("input", { name: "confirm", type: "password", autocomplete: "new-password", required: true })),
     h("button", { class: "btn btn-primary", type: "submit" }, "Create account"),
   );
-  const tabs = tabBar([["signin", "Sign in"], ["signup", "Create account"]], mode, (m) => renderAuth(m));
-  put(app(), 
+  put(app(),
     h("main", { class: "center card narrow" },
       h("button", { class: "link back", onclick: renderLanding }, "← Back"),
       h("h1", {}, mode === "signin" ? "Welcome back" : "Create your account"),
-      tabs,
+      tabBar([["signin", "Sign in"], ["signup", "Create account"]], mode, renderAuth),
       msg,
       mode === "signin" ? signin : signup,
     ),
@@ -357,72 +295,66 @@ function renderAuth(mode) {
   app().querySelector("input")?.focus();
 }
 
-function field(label, input, help) {
-  const id = input.id || `f-${Math.random().toString(36).slice(2, 9)}`;
-  input.id = id;
-  return h("div", { class: "field" }, h("label", { for: id }, label), input, help ? h("p", { class: "help" }, help) : null);
-}
-
-function tabBar(items, active, onPick) {
-  return h("div", { class: "tabs", role: "tablist" },
-    items.map(([id, label]) =>
-      h("button", { role: "tab", class: `tab ${id === active ? "active" : ""}`, "aria-selected": String(id === active), onclick: () => onPick(id) }, label),
-    ),
-  );
-}
-
 // ====================================================================== app shell
 
 const NAV = [
-  ["#/projects", "📂 Projects"],
   ["#/versions", "🚀 Versions"],
   ["#/filters", "🔍 Filters"],
+  ["#/workspace", "📂 Workspace"],
   ["#/config", "⚙️ Jira connection"],
 ];
 
-function shell(content) {
+function shell(...content) {
   const current = location.hash.split("?")[0];
   const nav = h("nav", { class: "nav", "aria-label": "Main" },
-    NAV.map(([href, label]) => {
-      const disabled = !state.connected && href !== "#/config";
-      return disabled
+    NAV.map(([href, label]) =>
+      !state.connected && href !== "#/config"
         ? h("span", { class: "nav-item disabled", title: "Connect to Jira first" }, label)
-        : h("a", { href, class: `nav-item ${current.startsWith(href) ? "active" : ""}`, "aria-current": current.startsWith(href) ? "page" : null }, label);
-    }),
+        : h("a", { href, class: `nav-item ${current === href ? "active" : ""}`, "aria-current": current === href ? "page" : null }, label),
+    ),
   );
-
   const who = state.guest
-    ? h("div", { class: "who" }, h("div", {}, h("strong", {}, "Guest mode")), h("p", { class: "muted small" }, "Settings stay in this browser."),
-        h("button", { class: "btn btn-primary btn-sm", onclick: () => { localStorage.removeItem("jvm:mode"); resetState(); renderAuth("signup"); } }, "Sign up to save"),
-        " ",
-        h("button", { class: "btn btn-ghost btn-sm", onclick: () => { state.api.clearGuest(); resetState(); renderLanding(); } }, "Leave & clear"))
-    : h("div", { class: "who" }, h("div", {}, "Signed in as ", h("strong", {}, state.user.username)),
-        h("button", { class: "btn btn-ghost btn-sm", onclick: async () => { await state.api.signOut(); resetState(); renderLanding(); } }, "Sign out"));
+    ? h("div", { class: "who" },
+        h("div", {}, h("strong", {}, "Guest mode"), h("span", { class: "muted small" }, " · this browser only")),
+        h("div", { class: "row tight" },
+          h("button", { class: "btn btn-primary btn-sm", onclick: () => { localStorage.removeItem("jvm:mode"); resetState(); renderAuth("signup"); } }, "Sign up to save"),
+          h("button", { class: "btn btn-ghost btn-sm", onclick: () => { state.api.clearGuest(); resetState(); renderLanding(); } }, "Leave & clear"),
+        ))
+    : h("div", { class: "who" },
+        h("div", {}, "Signed in as ", h("strong", {}, state.user.username)),
+        h("button", { class: "btn btn-ghost btn-sm", onclick: signOut }, "Sign out"));
 
-  const side = h("aside", { class: "sidebar" },
-    h("a", { href: "#/projects", class: "brand" }, "🎯 Jira Version Manager"),
-    who,
-    nav,
-    state.connected ? shortcutsBox() : null,
+  put(app(),
+    h("div", { class: "layout" },
+      h("aside", { class: "sidebar" },
+        h("a", { href: "#/versions", class: "brand" }, "🎯 Jira Version Manager"),
+        who,
+        nav,
+        state.connected ? savedSelections() : null,
+      ),
+      h("main", { class: "content", id: "main" }, content),
+    ),
   );
-  put(app(), h("div", { class: "layout" }, side, h("main", { class: "content", id: "main" }, content)));
 }
 
-function shortcutsBox() {
+// ---------------------------------------------------------------------- saved selections
+
+function savedSelections() {
   const names = Object.keys(state.shortcuts).sort((a, b) => a.localeCompare(b));
   return h("section", { class: "shortcuts" },
-    h("div", { class: "shortcuts-head" },
-      h("h2", {}, "Shortcuts"),
-      h("button", { class: "btn btn-sm", disabled: state.guest || !state.selected.size, title: state.guest ? "Sign up to save shortcuts" : state.selected.size ? "Save the selected projects as a shortcut" : "Select projects first", onclick: saveShortcut }, "＋ Save"),
-    ),
-    state.guest ? h("p", { class: "muted small" }, "Sign up to save shortcuts.") : null,
-    !state.guest && !names.length ? h("p", { class: "muted small" }, "Select projects, then save them here for one-click access.") : null,
+    h("h2", {}, "Saved selections"),
+    state.guest
+      ? h("p", { class: "muted small" }, "Sign up to save groups of projects.")
+      : !names.length
+        ? h("p", { class: "muted small" }, "Pick projects on the Versions page, then save them here for one-click access.")
+        : null,
     h("ul", { class: "shortcut-list" },
       names.map((name) => {
         const sc = state.shortcuts[name];
         return h("li", {},
-          h("button", { class: "shortcut", title: (sc.projects || []).join(", "), onclick: () => applyShortcut(name) }, `📍 ${name}`, h("span", { class: "muted small" }, ` ${(sc.projects || []).length}`)),
-          h("button", { class: "icon-btn", "aria-label": `Delete shortcut ${name}`, onclick: () => deleteShortcut(name) }, "🗑"),
+          h("button", { class: "shortcut", title: (sc.projects || []).join(", "), onclick: () => applyShortcut(name) },
+            name, h("span", { class: "count" }, (sc.projects || []).length)),
+          h("button", { class: "icon-btn", "aria-label": `Delete saved selection ${name}`, onclick: () => deleteShortcut(name) }, "✕"),
         );
       }),
     ),
@@ -430,32 +362,35 @@ function shortcutsBox() {
 }
 
 async function saveShortcut() {
-  const name = prompt(`Name for this shortcut (${plural(state.selected.size, "project")}):`)?.trim();
+  const name = await promptDialog("Save this selection", {
+    label: "Name",
+    help: `${plural(state.selected.size, "project")}: ${selectedList().join(", ")}`,
+  });
   if (!name) return;
-  if (state.shortcuts[name] && !confirm(`Replace the shortcut "${name}"?`)) return;
-  const next = { ...state.shortcuts, [name]: { projects: [...state.selected].sort(), versions: state.prefillVersions } };
+  if (state.shortcuts[name] && !(await confirmDialog("Replace it?", `There's already a selection called "${name}".`, { ok: "Replace" }))) return;
+  const next = { ...state.shortcuts, [name]: { projects: selectedList(), versions: splitList(state.create.names) } };
   try {
     await withWake(() => state.api.saveSettings(state.user.id, { shortcuts: next }));
     state.shortcuts = next;
+    toast(`Saved "${name}".`);
     route();
   } catch (e) {
-    alert(`Couldn't save the shortcut: ${e.message}`);
+    toast(`Couldn't save: ${e.message}`, "error");
   }
 }
 
 function applyShortcut(name) {
   const sc = state.shortcuts[name];
   const missing = (sc.projects || []).filter((k) => !state.managed.includes(k));
-  state.selected = new Set((sc.projects || []).filter((k) => state.managed.includes(k)));
-  state.prefillVersions = sc.versions || [];
-  saveSelected();
-  if (missing.length) alert(`Not in your workspace any more, so not selected: ${missing.join(", ")}`);
-  location.hash = "#/versions";
-  route();
+  setSelection((sc.projects || []).filter((k) => state.managed.includes(k)));
+  if (sc.versions?.length) state.create.names = sc.versions.join(", ");
+  if (missing.length) toast(`Not in your workspace any more: ${missing.join(", ")}`, "error");
+  if (location.hash !== "#/versions") location.hash = "#/versions";
+  else route();
 }
 
 async function deleteShortcut(name) {
-  if (!confirm(`Delete the shortcut "${name}"?`)) return;
+  if (!(await confirmDialog("Delete saved selection?", `"${name}" will be removed. Your projects aren't affected.`, { ok: "Delete", danger: true }))) return;
   const next = { ...state.shortcuts };
   delete next[name];
   try {
@@ -463,49 +398,45 @@ async function deleteShortcut(name) {
     state.shortcuts = next;
     route();
   } catch (e) {
-    alert(`Couldn't delete the shortcut: ${e.message}`);
+    toast(`Couldn't delete: ${e.message}`, "error");
   }
+}
+
+function setSelection(keys) {
+  state.selected = new Set(keys);
+  state.status.picked.clear();
+  saveSelected();
 }
 
 async function saveManaged(next) {
   if (state.guest) state.api.saveGuest({ managed: next });
   else await withWake(() => state.api.saveSettings(state.user.id, { managed: next }));
   state.managed = next;
-  state.selected = new Set([...state.selected].filter((k) => next.includes(k)));
-  saveSelected();
+  setSelection([...state.selected].filter((k) => next.includes(k)));
 }
 
 // ====================================================================== router
 
 function route() {
-  const path = location.hash.split("?")[0] || "#/projects";
+  const path = location.hash.split("?")[0] || "#/versions";
   if (!state.connected && path !== "#/config") {
     location.hash = "#/config";
     return;
   }
-  if (path.startsWith("#/config")) return pageConfig();
-  if (path.startsWith("#/projects")) return pageProjects(path.endsWith("/manage") ? "manage" : "active");
-  if (path.startsWith("#/versions")) return pageVersions();
-  if (path.startsWith("#/filters")) return pageFilters();
-  location.hash = "#/projects";
+  if (path === "#/config") return pageConfig();
+  if (path === "#/workspace") return pageWorkspace();
+  if (path === "#/versions") return pageVersions();
+  if (path === "#/filters") return pageFilters();
+  location.hash = "#/versions"; // includes the old #/projects links
 }
 
-function pageLoading(title, text = "Loading…") {
-  shell([h("h1", {}, title), h("p", { class: "muted spinner" }, text)]);
-}
-
-function pageError(title, err, retry) {
-  shell([h("h1", {}, title), notice("error", err.message || String(err)), h("button", { class: "btn", onclick: retry }, "Try again")]);
-}
-
-// ---------------------------------------------------------------------- config
+// ---------------------------------------------------------------------- Jira connection
 
 function pageConfig() {
   const msg = h("div");
   const url = h("input", { name: "url", type: "url", placeholder: "https://yourcompany.atlassian.net", value: state.creds.base_url, required: true });
   const email = h("input", { name: "email", type: "email", value: state.creds.email || state.user?.email || "", required: true });
   const token = h("input", { name: "token", type: "password", autocomplete: "off", placeholder: state.creds.has_token ? "Saved — leave blank to keep it" : "Paste your API token", required: !state.creds.has_token });
-
   const current = () => ({ base_url: url.value.trim().replace(/\/+$/, ""), email: email.value.trim(), token: token.value.trim() });
 
   async function test(button) {
@@ -516,13 +447,11 @@ function pageConfig() {
     }
     const done = button ? busy(button, "Testing…") : () => {};
     try {
-      const me = await withWake(() =>
-        state.jira.myself({ ...c, use_saved_token: !c.token && state.creds.has_token && !state.guest }),
-      );
-      if (me) put(msg, notice("ok", `✅ Connected to Jira as ${me.displayName || me.emailAddress || c.email}.`));
-      return !!me;
+      const me = await state.jira.myself({ ...c, use_saved_token: !c.token && state.creds.has_token && !state.guest });
+      put(msg, notice("ok", `Connected to Jira as ${me?.displayName || me?.emailAddress || c.email}.`));
+      return true;
     } catch (e) {
-      put(msg, notice("error", `❌ ${e.message}`));
+      put(msg, notice("error", e.message));
       return false;
     } finally {
       done();
@@ -535,6 +464,7 @@ function pageConfig() {
       const done = busy(form.querySelector("button[type=submit]"), "Saving…");
       try {
         if (!(await test())) return;
+        const siteChanged = c.base_url !== state.creds.base_url;
         if (state.guest) {
           state.api.saveGuest({ base_url: c.base_url, email: c.email, token: c.token || state.creds.token });
           state.creds = { ...c, token: c.token || state.creds.token, has_token: true };
@@ -543,10 +473,11 @@ function pageConfig() {
           state.creds = { base_url: c.base_url, email: c.email, has_token: true, token: "" };
         }
         state.connected = true;
-        state.allProjects = null;
         state.jira.forgetAll();
-        put(msg, notice("ok", "✅ Saved."));
-        location.hash = "#/projects";
+        state.filters = null;
+        if (siteChanged) state.projects = state.jira.cachedProjects()?.list || null;
+        toast("Jira connection saved.");
+        location.hash = state.managed.length ? "#/versions" : "#/workspace";
       } catch (err) {
         put(msg, notice("error", err.message));
       } finally {
@@ -561,32 +492,17 @@ function pageConfig() {
       h("button", { class: "btn", type: "button", onclick: (e) => test(e.target) }, "Test connection"),
     ),
   );
-  shell([
-    h("h1", {}, "⚙️ Jira connection"),
+  shell(
+    h("h1", {}, "Jira connection"),
     !state.connected ? notice("info", "Connect to your Jira site to get started.") : null,
     msg,
     form,
-  ]);
+  );
 }
 
-// ---------------------------------------------------------------------- projects
+// ---------------------------------------------------------------------- workspace
 
-async function pageProjects(tab) {
-  if (!state.allProjects) {
-    pageLoading("📂 Projects", "Loading your Jira projects…");
-    try {
-      if (!(await withWake(() => ensureProjects()))) return;
-    } catch (e) {
-      return pageError("📂 Projects", e, () => pageProjects(tab));
-    }
-  }
-  const tabs = tabBar([["active", "🎯 Select projects"], ["manage", "⚙️ Manage workspace"]], tab, (t) => {
-    location.hash = t === "manage" ? "#/projects/manage" : "#/projects";
-  });
-  shell([h("h1", {}, "📂 Projects"), tabs, tab === "manage" ? manageWorkspace() : selectProjects()]);
-}
-
-function projectChecklist(projects, checked, onToggle, { name }) {
+function checklist(projects, checked, onToggle, name) {
   return h("div", { class: "checklist" },
     projects.map((p) =>
       h("label", { class: "check" },
@@ -598,89 +514,39 @@ function projectChecklist(projects, checked, onToggle, { name }) {
   );
 }
 
-function selectProjects() {
-  const ws = workspace();
-  if (!ws.length) {
-    return h("div", { class: "card" },
-      h("p", {}, "Your workspace is empty. Add the Jira projects you work with first."),
-      h("div", { class: "row" },
-        h("a", { class: "btn btn-primary", href: "#/projects/manage" }, "Add projects"),
-        h("button", { class: "btn", onclick: async (e) => { const d = busy(e.target, "Adding…"); try { await saveManaged(state.allProjects.map((p) => p.key)); route(); } catch (err) { alert(err.message); } finally { d(); } } }, `Add all ${state.allProjects.length}`),
-      ),
-    );
-  }
-  const search = h("input", { type: "search", placeholder: "Filter projects…", "aria-label": "Filter projects" });
-  const count = h("span", { class: "muted" });
-  const listHost = h("div");
-  const footer = h("div", { class: "sticky-actions" });
-  const visible = () => {
-    const q = search.value.trim().toLowerCase();
-    return ws.filter((p) => !q || p.key.toLowerCase().includes(q) || p.name.toLowerCase().includes(q));
-  };
-  const refresh = () => {
-    count.textContent = `${state.selected.size} of ${ws.length} selected`;
-    put(footer, 
-      state.selected.size
-        ? h("a", { class: "btn btn-primary", href: "#/versions" }, `Manage versions in ${plural(state.selected.size, "project")} →`)
-        : h("span", { class: "muted" }, "Select the projects you want to work on."),
-    );
-  };
-  const draw = () => {
-    put(listHost, projectChecklist(visible(), state.selected, (key, on) => {
-      on ? state.selected.add(key) : state.selected.delete(key);
-      saveSelected();
-      refresh();
-      $(".shortcuts")?.replaceWith(shortcutsBox());
-    }, { name: "select" }));
-  };
-  search.addEventListener("input", draw);
-  const setAll = (on) => {
-    for (const p of visible()) on ? state.selected.add(p.key) : state.selected.delete(p.key);
-    saveSelected();
-    draw();
-    refresh();
-    $(".shortcuts")?.replaceWith(shortcutsBox());
-  };
-  draw();
-  refresh();
-  return h("div", { class: "card" },
-    h("div", { class: "toolbar" }, search,
-      h("button", { class: "btn btn-sm", onclick: () => setAll(true) }, "Select all"),
-      h("button", { class: "btn btn-sm", onclick: () => setAll(false) }, "Clear"),
-      count),
-    listHost,
-    footer,
-  );
-}
+const matches = (q) => (p) => !q || p.key.toLowerCase().includes(q) || (p.name || "").toLowerCase().includes(q);
 
-function manageWorkspace() {
+async function pageWorkspace() {
+  if (!state.projects) {
+    shell(h("h1", {}, "Workspace"), h("p", { class: "muted spinner" }, "Loading your Jira projects…"));
+    try {
+      await ensureProjects();
+    } catch (e) {
+      return shell(h("h1", {}, "Workspace"), notice("error", e.message), h("button", { class: "btn", onclick: pageWorkspace }, "Try again"));
+    }
+    if (location.hash !== "#/workspace") return;
+  }
   const msg = h("div");
-  const inWs = workspace();
-  const available = state.allProjects.filter((p) => !state.managed.includes(p.key));
+  const inWs = state.managed.map((k) => ({ key: k, name: projectName(k) }));
+  const available = state.projects.filter((p) => !state.managed.includes(p.key));
   const toAdd = new Set();
   const toRemove = new Set();
   const search = h("input", { type: "search", placeholder: "Search Jira projects…", "aria-label": "Search Jira projects" });
   const availHost = h("div");
-  const addBtn = h("button", { class: "btn btn-primary", disabled: true, onclick: async (e) => {
-      const d = busy(e.target, "Adding…");
+  const action = (label, working, next) => h("button", { class: "btn btn-primary", disabled: true, onclick: async (e) => {
+      const d = busy(e.target, working);
       try {
-        await saveManaged([...state.managed, ...toAdd]);
+        await saveManaged(next());
+        toast("Workspace updated.");
         route();
       } catch (err) {
         put(msg, notice("error", err.message));
         d();
       }
-    } }, "Add selected");
-  const rmBtn = h("button", { class: "btn btn-danger", disabled: true, onclick: async (e) => {
-      const d = busy(e.target, "Removing…");
-      try {
-        await saveManaged(state.managed.filter((k) => !toRemove.has(k)));
-        route();
-      } catch (err) {
-        put(msg, notice("error", err.message));
-        d();
-      }
-    } }, "Remove selected");
+    } }, label);
+  const addBtn = action("Add selected", "Adding…", () => [...state.managed, ...toAdd]);
+  const rmBtn = action("Remove selected", "Removing…", () => state.managed.filter((k) => !toRemove.has(k)));
+  rmBtn.classList.replace("btn-primary", "btn-danger");
   const sync = () => {
     addBtn.disabled = !toAdd.size;
     addBtn.textContent = toAdd.size ? `Add ${plural(toAdd.size, "project")}` : "Add selected";
@@ -688,23 +554,38 @@ function manageWorkspace() {
     rmBtn.textContent = toRemove.size ? `Remove ${plural(toRemove.size, "project")}` : "Remove selected";
   };
   const drawAvail = () => {
-    const q = search.value.trim().toLowerCase();
-    const list = available.filter((p) => !q || p.key.toLowerCase().includes(q) || p.name.toLowerCase().includes(q));
-    put(availHost, 
+    const list = available.filter(matches(search.value.trim().toLowerCase()));
+    put(availHost,
       list.length
-        ? projectChecklist(list, toAdd, (k, on) => { on ? toAdd.add(k) : toAdd.delete(k); sync(); }, { name: "add" })
+        ? checklist(list, toAdd, (k, on) => { on ? toAdd.add(k) : toAdd.delete(k); sync(); }, "add")
         : h("p", { class: "muted" }, available.length ? "No match." : "Every Jira project is already in your workspace."),
     );
   };
   search.addEventListener("input", drawAvail);
   drawAvail();
 
-  return h("div", { class: "stack" },
+  shell(
+    h("h1", {}, "Workspace"),
+    h("p", { class: "muted" }, "The Jira projects you work with. You pick from these on the Versions page."),
     msg,
+    !state.managed.length && available.length
+      ? notice("info", "Your workspace is empty. ",
+          h("button", { class: "link", onclick: async (e) => { const d = busy(e.target, "Adding…"); try { await saveManaged(state.projects.map((p) => p.key)); route(); } catch (err) { put(msg, notice("error", err.message)); d(); } } }, `Add all ${available.length} projects`),
+          " or pick some below.")
+      : null,
     h("section", { class: "card" },
       h("div", { class: "card-head" },
         h("h2", {}, `Add from Jira (${available.length})`),
-        h("button", { class: "btn btn-sm btn-ghost", onclick: async (e) => { const d = busy(e.target, "Refreshing…"); try { await withWake(() => ensureProjects({ refresh: true })); route(); } catch (err) { put(msg, notice("error", err.message)); d(); } } }, "↻ Refresh from Jira"),
+        h("button", { class: "btn btn-sm btn-ghost", onclick: async (e) => {
+            const d = busy(e.target, "Refreshing…");
+            try {
+              await ensureProjects({ refresh: true });
+              route();
+            } catch (err) {
+              put(msg, notice("error", err.message));
+              d();
+            }
+          } }, "↻ Refresh from Jira"),
       ),
       h("div", { class: "toolbar" }, search),
       availHost,
@@ -713,7 +594,7 @@ function manageWorkspace() {
     h("section", { class: "card" },
       h("h2", {}, `In your workspace (${inWs.length})`),
       inWs.length
-        ? projectChecklist(inWs, toRemove, (k, on) => { on ? toRemove.add(k) : toRemove.delete(k); sync(); }, { name: "remove" })
+        ? checklist(inWs, toRemove, (k, on) => { on ? toRemove.add(k) : toRemove.delete(k); sync(); }, "remove")
         : h("p", { class: "muted" }, "Nothing yet."),
       h("div", { class: "row" }, rmBtn),
     ),
@@ -722,323 +603,360 @@ function manageWorkspace() {
 
 // ---------------------------------------------------------------------- versions
 
-function workingOn(keys) {
-  return h("p", { class: "working-on" },
-    h("strong", {}, `Working on ${plural(keys.length, "project")}: `),
-    keys.map((k) => h("span", { class: "chip" }, k)),
-    " ",
-    h("a", { href: "#/projects" }, "change"),
+async function pickProjects() {
+  if (!state.projects) ensureProjects().catch(() => {}); // only for names; the keys are enough
+  const picked = new Set(selectedList());
+  const all = state.managed.map((k) => ({ key: k, name: projectName(k) })).sort((a, b) => a.key.localeCompare(b.key));
+  const search = h("input", { type: "search", placeholder: "Filter projects…", "aria-label": "Filter projects", autofocus: true });
+  const listHost = h("div");
+  const count = h("span", { class: "muted small" });
+  const visible = () => all.filter(matches(search.value.trim().toLowerCase()));
+  const draw = () => {
+    count.textContent = `${picked.size} of ${all.length} selected`;
+    put(listHost, checklist(visible(), picked, (k, on) => { on ? picked.add(k) : picked.delete(k); count.textContent = `${picked.size} of ${all.length} selected`; }, "pick"));
+  };
+  const setAll = (on) => { for (const p of visible()) on ? picked.add(p.key) : picked.delete(p.key); draw(); };
+  search.addEventListener("input", draw);
+  draw();
+  const ok = await dialog({
+    title: "Choose projects",
+    wide: true,
+    body: [
+      h("div", { class: "toolbar" }, search,
+        h("button", { type: "button", class: "btn btn-sm", onclick: () => setAll(true) }, "All"),
+        h("button", { type: "button", class: "btn btn-sm", onclick: () => setAll(false) }, "None"),
+        count),
+      listHost,
+      h("p", { class: "muted small" }, "Missing one? ", h("a", { href: "#/workspace" }, "Add it to your workspace"), "."),
+    ],
+    buttons: [{ label: "Use these projects", value: true, primary: true }],
+  });
+  if (!ok) return;
+  setSelection([...picked]);
+  route();
+}
+
+function projectBar(keys) {
+  return h("div", { class: "project-bar" },
+    h("div", { class: "chips" },
+      keys.length
+        ? keys.map((k) => h("span", { class: "chip", title: projectName(k) }, k))
+        : h("span", { class: "muted" }, "No projects selected"),
+    ),
+    h("div", { class: "row tight" },
+      h("button", { class: "btn btn-sm", onclick: pickProjects }, keys.length ? "Change projects" : "Choose projects"),
+      !state.guest && keys.length ? h("button", { class: "btn btn-sm btn-ghost", onclick: saveShortcut }, "Save selection") : null,
+    ),
   );
 }
 
-async function pageVersions() {
-  if (!state.allProjects) {
-    pageLoading("🚀 Versions");
-    try {
-      if (!(await withWake(() => ensureProjects()))) return;
-    } catch (e) {
-      return pageError("🚀 Versions", e, pageVersions);
-    }
-  }
+function pageVersions() {
   const keys = selectedList();
-  const tabs = tabBar([["create", "Create"], ["release", "Release / Archive"], ["rename", "Rename"]], state.versionsTab, (t) => {
-    state.versionsTab = t;
-    pageVersions();
-  });
-  if (!keys.length) {
-    return shell([h("h1", {}, "🚀 Versions"), notice("info", "No projects selected. ", h("a", { href: "#/projects" }, "Pick some projects"), " first.")]);
+  if (!state.managed.length) {
+    return shell(h("h1", {}, "Versions"),
+      h("div", { class: "card empty" },
+        h("h2", {}, "Add your projects first"),
+        h("p", {}, "Pick the Jira projects you work with. You'll choose from them here."),
+        h("a", { class: "btn btn-primary", href: "#/workspace" }, "Set up workspace"),
+      ));
   }
-  const body = h("div");
-  shell([h("h1", {}, "🚀 Versions"), workingOn(keys), tabs, body]);
-  if (state.versionsTab === "create") body.append(createTab(keys));
-  else if (state.versionsTab === "release") releaseTab(keys, body);
-  else renameTab(keys, body);
+  if (!keys.length) {
+    shell(h("h1", {}, "Versions"), projectBar(keys),
+      h("div", { class: "card empty" }, h("p", {}, "Choose the projects to work on."), h("button", { class: "btn btn-primary", onclick: pickProjects }, "Choose projects")));
+    return;
+  }
+
+  const freshness = h("span", { class: "muted small" });
+  const resultsHost = h("div");
+  const problems = h("div");
+  let errors = {};
+  let loading = false;
+
+  const tabs = {
+    create: () => createTab(keys, resultsHost),
+    status: () => statusTab(keys, resultsHost),
+    rename: () => renameTab(keys, resultsHost),
+  };
+  const tab = tabs[state.versionsTab]();
+  const refreshView = () => {
+    const { byKey, missing, oldest } = state.jira.peekVersions(keys);
+    const errs = Object.entries(errors);
+    put(freshness,
+      loading ? h("span", { class: "spinner" }, "Loading versions…") : oldest ? `Versions loaded ${ago(oldest)} · ` : null,
+      !loading ? h("button", { class: "link", onclick: () => load(0) }, "Refresh") : null,
+    );
+    put(problems, errs.length ? notice("error", `Couldn't load versions for ${errs.map(([k, m]) => `${k} (${m})`).join("; ")}`) : null);
+    tab.refresh(byKey, missing.length > 0 && loading);
+  };
+  async function load(maxAge = VERSIONS_MAX_AGE_MS) {
+    loading = true;
+    refreshView();
+    try {
+      ({ errors } = await state.jira.versions(keys, { maxAge }));
+    } catch (e) {
+      errors = Object.fromEntries(keys.map((k) => [k, e.message]));
+    }
+    loading = false;
+    if (tab.el.isConnected) refreshView();
+  }
+
+  shell(
+    h("div", { class: "page-head" }, h("h1", {}, "Versions"), freshness),
+    projectBar(keys),
+    tabBar([["create", "Create"], ["status", "Release & archive"], ["rename", "Rename"]], state.versionsTab, (t) => {
+      state.versionsTab = t;
+      route();
+    }),
+    problems,
+    tab.el,
+    resultsHost,
+  );
+  refreshView();
+  const { missing, oldest } = state.jira.peekVersions(keys);
+  if (missing.length || Date.now() - oldest > VERSIONS_MAX_AGE_MS) load();
 }
 
-function createTab(keys) {
-  const out = h("div");
-  const names = h("input", { name: "names", placeholder: "e.g. 2026Train1, 2026Train2", value: state.prefillVersions.join(", ") });
-  const start = h("input", { name: "start", type: "date" });
-  const release = h("input", { name: "release", type: "date" });
-  const go = h("button", { class: "btn btn-primary", type: "submit" }, "Create versions");
+/**
+ * Shared flow for every batch action: read fresh versions, build the plan, preview it, run it.
+ * plan(byKey) returns steps (see plan.js). Returns the steps that succeeded.
+ */
+async function runPlanned({ keys, title, verb, button, resultsHost, plan, after }) {
+  const done = busy(button, "Checking Jira…");
+  let loaded;
+  try {
+    loaded = await state.jira.versions(keys, { maxAge: 0 }); // act on what Jira has now
+  } catch (e) {
+    done();
+    put(resultsHost, notice("error", e.message));
+    return [];
+  }
+  done();
+  const steps = plan(loaded.byKey);
+  const todo = steps.filter((s) => s.request);
+  const skipped = steps.filter((s) => s.skip);
+  const failedReads = Object.entries(loaded.errors);
+
+  const list = (items, cls) => h("ul", { class: `plan-list ${cls}` }, items.map((s) => h("li", {}, s.text, s.skip ? h("span", { class: "muted" }, ` — ${s.skip}`) : null)));
+  if (!todo.length) {
+    put(resultsHost, notice("info", "Nothing to do. ", skipped.length ? `${plural(skipped.length, "version")} skipped: ${skipped.map((s) => `${s.text} (${s.skip})`).join(", ")}.` : "None of the selected projects have these versions."));
+    return [];
+  }
+  const ok = await dialog({
+    title,
+    wide: true,
+    body: [
+      h("p", {}, h("strong", {}, `${verb} ${plural(todo.length, "version")}`), ` in ${plural(new Set(todo.map((s) => s.key)).size, "project")}.`),
+      list(todo, "plan-do"),
+      skipped.length ? [h("p", { class: "muted" }, `Skipping ${skipped.length}:`), list(skipped, "plan-skip")] : null,
+      failedReads.length ? notice("error", `Couldn't read ${failedReads.map(([k]) => k).join(", ")}; they'll be left alone.`) : null,
+    ],
+    buttons: [{ label: `${verb} ${todo.length}`, value: true, primary: true }],
+  });
+  if (!ok) return [];
+
+  const panel = progressPanel(title, todo.length + failedReads.length);
+  put(resultsHost, panel.el);
+  panel.el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  for (const s of skipped) panel.add("skip", `${s.text} — ${s.skip}`);
+  for (const [k, m] of failedReads) panel.add("fail", `${k}: couldn't read versions — ${m}`);
+  const succeeded = [];
+  await state.jira.run(todo, (s, r) => {
+    if (r.ok) succeeded.push(s);
+    const hint = r.ok ? "" : ` — ${r.error.message}`;
+    panel.add(r.ok ? "ok" : "fail", s.text + hint);
+  });
+  panel.finish(after?.(succeeded));
+  return succeeded;
+}
+
+function createTab(keys, resultsHost) {
+  const f = state.create;
+  const names = h("input", { name: "names", placeholder: "e.g. 2026Train1, 2026Train2", value: f.names, oninput: (e) => { f.names = e.target.value; sync(); } });
+  const start = h("input", { name: "start", type: "date", value: f.start, oninput: (e) => (f.start = e.target.value) });
+  const release = h("input", { name: "release", type: "date", value: f.release, oninput: (e) => (f.release = e.target.value) });
+  const hint = h("div", { class: "hint" });
+  const go = h("button", { class: "btn btn-primary", type: "submit" }, "Create");
+  let byKey = {};
   const sync = () => {
-    const n = splitList(names.value).length;
-    go.disabled = !n;
-    go.textContent = n ? `Create ${plural(n, "version")} in ${plural(keys.length, "project")}` : "Create versions";
+    const wanted = splitList(f.names);
+    go.disabled = !wanted.length;
+    go.textContent = wanted.length ? `Create ${plural(wanted.length, "version")} in ${plural(keys.length, "project")}` : "Create";
+    // live hint from the cache: which names already exist where
+    put(hint, wanted.map((n) => {
+      const have = keys.filter((k) => (byKey[k] || []).some((v) => v.name.toLowerCase() === n.toLowerCase()));
+      return have.length
+        ? h("div", { class: "muted small" }, `“${n}” already exists in ${have.length === keys.length ? "every project" : have.join(", ")}; those will be skipped.`)
+        : null;
+    }));
   };
-  names.addEventListener("input", sync);
-  sync();
-  const form = h("form", { class: "card stack", onsubmit: async (e) => {
+  const el = h("form", { class: "card stack", onsubmit: async (e) => {
       e.preventDefault();
-      const wanted = splitList(names.value);
-      if (start.value && release.value && start.value > release.value) {
-        return put(out, notice("error", "The start date is after the release date."));
-      }
-      state.prefillVersions = wanted;
-      const done = busy(go, "Creating…");
-      const panel = resultsPanel("Create versions");
-      put(out, panel.el);
-      for (const key of keys) {
-        let existing;
-        try {
-          existing = new Set((await state.jira.versions(key, { fresh: true })).map((v) => v.name.toLowerCase()));
-        } catch (err) {
-          panel.add("fail", `${key}: couldn't read versions — ${err.message}`);
-          continue;
-        }
-        for (const name of wanted) {
-          if (existing.has(name.toLowerCase())) {
-            panel.add("skip", `${key}: ${name} already exists`);
-            continue;
-          }
-          try {
-            await state.jira.create(key, name, { startDate: start.value || undefined, releaseDate: release.value || undefined });
-            panel.add("ok", `${key}: created ${name}`);
-          } catch (err) {
-            panel.add("fail", `${key}: ${name} — ${err.message}`);
-          }
-        }
-      }
-      panel.done();
-      done();
+      const wanted = splitList(f.names);
+      if (f.start && f.release && f.start > f.release) return put(resultsHost, notice("error", "The start date is after the release date."));
+      const ok = await runPlanned({
+        keys, title: "Create versions", verb: "Create", button: go, resultsHost,
+        plan: (fresh) => planCreate(fresh, keys, wanted, { startDate: f.start || undefined, releaseDate: f.release || undefined, note }),
+      });
+      if (ok.length) byKey = state.jira.peekVersions(keys).byKey;
       sync();
     } },
-    field("Version names (comma separated)", names),
+    field("Version names", names, "Separate several with commas."),
     h("div", { class: "grid-2" }, field("Start date (optional)", start), field("Release date (optional)", release)),
+    hint,
     h("div", { class: "row" }, go),
   );
-  return h("div", {}, form, out);
+  return { el, refresh(data) { byKey = data; sync(); } };
 }
 
-// Load versions for the selected projects; returns { byKey, errors } or null when waiting on the DB.
-async function loadVersions(keys, host, opts) {
-  put(host, h("p", { class: "muted spinner" }, `Loading versions from ${plural(keys.length, "project")}…`));
-  const res = await withWake(() => state.jira.versionsFor(keys, opts));
-  if (!res) return null;
-  const byKey = {};
-  const errors = [];
-  for (const k of keys) {
-    if (res[k] instanceof Error) errors.push(`${k}: ${res[k].message}`);
-    else byKey[k] = res[k];
-  }
-  return { byKey, errors };
-}
-
-async function releaseTab(keys, host, opts = {}) {
-  const loaded = await loadVersions(keys, host, opts);
-  if (!loaded) return;
-  const { byKey, errors } = loaded;
-  const want = (v) => (state.showReleased ? v.released && !v.archived : !v.released && !v.archived);
-  const names = new Map(); // name -> [project keys]
-  for (const [k, list] of Object.entries(byKey)) for (const v of list) if (want(v)) names.set(v.name, [...(names.get(v.name) || []), k]);
-  const sorted = [...names.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  const picked = new Set(); // never pre-ticked: releasing must be a deliberate choice
-  const out = h("div");
-  const search = h("input", { type: "search", placeholder: "Filter versions…", "aria-label": "Filter versions" });
+function statusTab(keys, resultsHost) {
+  const s = state.status;
+  const search = h("input", { type: "search", placeholder: "Filter versions…", "aria-label": "Filter versions", value: s.search });
   const listHost = h("div");
+  const count = h("span", { class: "muted small" });
   const relBtn = h("button", { class: "btn btn-primary" }, "Release");
   const arcBtn = h("button", { class: "btn" }, "Archive");
+  let rows = [];
+  const include = (v) => !v.archived && v.released === s.released;
   const sync = () => {
-    relBtn.disabled = !picked.size || state.showReleased;
-    arcBtn.disabled = !picked.size;
-    relBtn.textContent = picked.size ? `✅ Release ${plural(picked.size, "version")}` : "✅ Release";
-    arcBtn.textContent = picked.size ? `📦 Archive ${plural(picked.size, "version")}` : "📦 Archive";
+    for (const n of s.picked) if (!rows.some((r) => r.name === n)) s.picked.delete(n);
+    relBtn.hidden = s.released;
+    relBtn.disabled = arcBtn.disabled = !s.picked.size;
+    relBtn.textContent = s.picked.size ? `Release ${plural(s.picked.size, "version")}` : "Release";
+    arcBtn.textContent = s.picked.size ? `Archive ${plural(s.picked.size, "version")}` : "Archive";
   };
-  const draw = () => {
-    const q = search.value.trim().toLowerCase();
-    const list = sorted.filter((n) => !q || n.toLowerCase().includes(q));
-    put(listHost, 
-      list.length
-        ? h("div", { class: "checklist" },
-            list.map((n) =>
-              h("label", { class: "check" },
-                h("input", { type: "checkbox", name: "version", value: n, checked: picked.has(n), onchange: (e) => { e.target.checked ? picked.add(n) : picked.delete(n); sync(); } }),
-                h("span", { class: "check-key" }, n),
-                h("span", { class: "check-name" }, names.get(n).length === keys.length ? "all projects" : `${names.get(n).length} of ${keys.length}: ${names.get(n).join(", ")}`),
+  const visible = () => rows.filter((r) => !s.search || r.name.toLowerCase().includes(s.search.toLowerCase()));
+  const draw = (loading) => {
+    const list = visible();
+    count.textContent = rows.length ? `${list.length} of ${rows.length}` : "";
+    put(listHost,
+      loading && !rows.length
+        ? h("p", { class: "muted spinner" }, "Loading versions…")
+        : list.length
+          ? h("div", { class: "version-list" },
+              list.map((r) =>
+                h("label", { class: "version-row" },
+                  h("input", { type: "checkbox", name: "version", value: r.name, checked: s.picked.has(r.name), onchange: (e) => { e.target.checked ? s.picked.add(r.name) : s.picked.delete(r.name); sync(); } }),
+                  h("span", { class: "version-name" }, r.name),
+                  h("span", { class: "version-where", title: r.keys.join(", ") },
+                    r.keys.length === keys.length ? `all ${keys.length} projects` : `${r.keys.length}/${keys.length}: ${r.keys.join(", ")}`),
+                ),
               ),
-            ),
-          )
-        : h("p", { class: "muted" }, sorted.length ? "No match." : state.showReleased ? "No released (unarchived) versions." : "No unreleased versions."),
+            )
+          : h("p", { class: "muted" }, rows.length ? "No match." : s.released ? "No released versions waiting to be archived." : "No unreleased versions."),
     );
+    sync();
   };
-  search.addEventListener("input", draw);
+  search.addEventListener("input", () => { s.search = search.value.trim(); draw(); });
+  const setAll = (on) => { for (const r of visible()) on ? s.picked.add(r.name) : s.picked.delete(r.name); draw(); };
 
-  async function run(kind) {
-    const verb = kind === "release" ? "Release" : "Archive";
-    if (!confirm(`${verb} ${plural(picked.size, "version")} (${[...picked].join(", ")}) in every selected project that has them?`)) return;
-    relBtn.disabled = arcBtn.disabled = true;
-    const panel = resultsPanel(`${verb} versions`);
-    put(out, panel.el);
-    for (const key of keys) {
-      let fresh;
-      try {
-        fresh = await state.jira.versions(key, { fresh: true });
-      } catch (err) {
-        panel.add("fail", `${key}: couldn't read versions — ${err.message}`);
-        continue;
-      }
-      for (const name of picked) {
-        const v = fresh.find((x) => x.name === name);
-        if (!v) continue; // not in this project: nothing to report
-        if (kind === "release" && v.released) { panel.add("skip", `${key}: ${name} already released`); continue; }
-        if (kind === "archive" && v.archived) { panel.add("skip", `${key}: ${name} already archived`); continue; }
-        try {
-          await state.jira[kind](key, v);
-          panel.add("ok", `${key}: ${kind === "release" ? "released" : "archived"} ${name}`);
-        } catch (err) {
-          panel.add("fail", `${key}: ${name} — ${err.message}`);
-        }
-      }
+  const act = (kind) => async (e) => {
+    const names = [...s.picked];
+    const ok = await runPlanned({
+      keys, title: kind === "release" ? "Release versions" : "Archive versions", verb: kind === "release" ? "Release" : "Archive",
+      button: e.currentTarget, resultsHost,
+      plan: (fresh) => planStatus(kind, fresh, keys, names, { today: today(), note }),
+    });
+    if (ok.length) {
+      s.picked.clear();
+      rows = versionIndex(state.jira.peekVersions(keys).byKey, keys, include);
+      draw();
     }
-    panel.done();
-    picked.clear();
-    const reload = h("button", { class: "btn", onclick: () => releaseTab(keys, host) }, "↻ Reload versions");
-    panel.el.append(reload);
-  }
-  relBtn.addEventListener("click", () => run("release"));
-  arcBtn.addEventListener("click", () => run("archive"));
-  draw();
-  sync();
+  };
+  relBtn.addEventListener("click", act("release"));
+  arcBtn.addEventListener("click", act("archive"));
 
-  put(host, 
-    errors.length ? notice("error", `Couldn't load: ${errors.join("; ")}`) : null,
-    h("div", { class: "card stack" },
-      h("div", { class: "toolbar" },
-        tabBar([["open", "Unreleased"], ["released", "Released, not archived"]], state.showReleased ? "released" : "open", (t) => {
-          state.showReleased = t === "released";
-          releaseTab(keys, host);
-        }),
-        search,
-        h("button", { class: "btn btn-sm btn-ghost", onclick: () => releaseTab(keys, host, { fresh: true }) }, "↻ Reload"),
-      ),
-      listHost,
-      h("div", { class: "row" }, relBtn, arcBtn),
+  const el = h("div", { class: "card stack" },
+    h("div", { class: "toolbar" },
+      tabBar([["open", "Unreleased"], ["released", "Released"]], s.released ? "released" : "open", (t) => {
+        s.released = t === "released";
+        s.picked.clear();
+        route();
+      }, { small: true }),
+      search,
+      h("button", { class: "btn btn-sm", onclick: () => setAll(true) }, "All"),
+      h("button", { class: "btn btn-sm", onclick: () => setAll(false) }, "None"),
+      count,
     ),
-    out,
+    listHost,
+    h("div", { class: "row" }, relBtn, arcBtn, h("span", { class: "muted small" }, "You'll see the full list before anything changes.")),
   );
+  return { el, refresh(byKey, loading) { rows = versionIndex(byKey, keys, include); draw(loading); } };
 }
 
-async function renameTab(keys, host) {
-  const loaded = await loadVersions(keys, host);
-  if (!loaded) return;
-  const { byKey, errors } = loaded;
-  const names = [...new Set(Object.values(byKey).flat().filter((v) => !v.archived).map((v) => v.name))].sort((a, b) =>
-    a.localeCompare(b, undefined, { numeric: true }),
-  );
-  const rows = [{ old: "", new: "" }];
-  const out = h("div");
+function renameTab(keys, resultsHost) {
+  const rows = state.renames;
   const rowsHost = h("div", { class: "stack" });
   const go = h("button", { class: "btn btn-primary" }, "Rename");
-  const active = () => rows.filter((r) => r.old && r.new.trim() && r.new.trim() !== r.old);
+  let names = [];
+  const active = () => rows.filter((r) => r.from && r.to.trim() && r.to.trim() !== r.from);
   const sync = () => {
     const n = active().length;
     go.disabled = !n;
-    go.textContent = n ? `✏️ Rename ${plural(n, "version")} in ${plural(keys.length, "project")}` : "✏️ Rename";
+    go.textContent = n ? `Rename ${plural(n, "version")}` : "Rename";
   };
   const draw = () => {
-    put(rowsHost, 
-      ...rows.map((r) => {
-        const sel = h("select", { "aria-label": "Current name", onchange: (e) => { r.old = e.target.value; sync(); } },
-          h("option", { value: "" }, "Select a version…"),
-          names.map((n) => h("option", { value: n, selected: n === r.old }, n)),
-        );
-        const input = h("input", { "aria-label": "New name", placeholder: "New name", value: r.new, oninput: (e) => { r.new = e.target.value; sync(); } });
-        return h("div", { class: "map-row" }, sel, h("span", { class: "arrow", "aria-hidden": "true" }, "→"), input,
-          h("button", { class: "icon-btn", "aria-label": "Remove row", disabled: rows.length === 1, onclick: () => { rows.splice(rows.indexOf(r), 1); draw(); sync(); } }, "✕"));
-      }),
+    put(rowsHost,
+      rows.map((r) =>
+        h("div", { class: "map-row" },
+          h("select", { "aria-label": "Current name", onchange: (e) => { r.from = e.target.value; sync(); } },
+            h("option", { value: "" }, names.length ? "Select a version…" : "Loading…"),
+            r.from && !names.some((n) => n.name === r.from) ? h("option", { value: r.from, selected: true }, r.from) : null,
+            names.map((n) => h("option", { value: n.name, selected: n.name === r.from }, `${n.name}  (${n.keys.length}/${keys.length})`)),
+          ),
+          h("span", { class: "arrow", "aria-hidden": "true" }, "→"),
+          h("input", { "aria-label": "New name", placeholder: "New name", value: r.to, oninput: (e) => { r.to = e.target.value; sync(); } }),
+          h("button", { class: "icon-btn", "aria-label": "Remove row", disabled: rows.length === 1, onclick: () => { rows.splice(rows.indexOf(r), 1); draw(); } }, "✕"),
+        ),
+      ),
     );
+    sync();
   };
   go.addEventListener("click", async () => {
-    const list = active();
-    const dupes = list.map((r) => r.new.trim()).filter((n, i, a) => a.indexOf(n) !== i);
-    if (dupes.length) return put(out, notice("error", `Two rows rename to the same name: ${[...new Set(dupes)].join(", ")}`));
-    if (!confirm(`Rename ${list.map((r) => `${r.old} → ${r.new.trim()}`).join(", ")} in every selected project that has them?`)) return;
-    const done = busy(go, "Renaming…");
-    const panel = resultsPanel("Rename versions");
-    put(out, panel.el);
-    const succeeded = [];
-    for (const key of keys) {
-      let fresh;
-      try {
-        fresh = await state.jira.versions(key, { fresh: true });
-      } catch (err) {
-        panel.add("fail", `${key}: couldn't read versions — ${err.message}`);
-        continue;
-      }
-      for (const r of list) {
-        const newName = r.new.trim();
-        const v = fresh.find((x) => x.name === r.old);
-        if (!v) continue;
-        if (fresh.some((x) => x.name.toLowerCase() === newName.toLowerCase() && x.id !== v.id)) {
-          panel.add("skip", `${key}: "${newName}" already exists, ${r.old} left as is`);
-          continue;
-        }
-        try {
-          await state.jira.rename(key, v, newName);
-          panel.add("ok", `${key}: ${r.old} → ${newName}`);
-          if (!succeeded.some((s) => s.old === r.old)) succeeded.push({ old: r.old, new: newName });
-        } catch (err) {
-          panel.add("fail", `${key}: ${r.old} — ${err.message}`);
-        }
-      }
-    }
-    panel.done();
-    done();
-    if (succeeded.length) {
-      state.lastRenames = succeeded;
-      panel.el.append(
-        h("p", {}, "Saved filters that use the old names won't follow the rename on their own."),
-        h("a", { class: "btn btn-primary", href: "#/filters" }, "🔍 Update filters with these renames →"),
-      );
-    }
-    rows.splice(0, rows.length, { old: "", new: "" });
-    renameTabRefreshNames();
+    const list = active().map((r) => ({ from: r.from, to: r.to.trim() }));
+    const dupes = list.map((r) => r.to.toLowerCase()).filter((n, i, a) => a.indexOf(n) !== i);
+    if (dupes.length) return put(resultsHost, notice("error", `Two rows rename to the same name: ${[...new Set(dupes)].join(", ")}`));
+    await runPlanned({
+      keys, title: "Rename versions", verb: "Rename", button: go, resultsHost,
+      plan: (fresh) => planRename(fresh, keys, list, { note }),
+      after: (succeeded) => {
+        const done = list.filter((r) => succeeded.some((s) => s.text.endsWith(`${r.from} → ${r.to}`)));
+        if (!done.length) return null;
+        state.lastRenames = done;
+        rows.splice(0, rows.length, { from: "", to: "" });
+        names = versionIndex(state.jira.peekVersions(keys).byKey, keys, (v) => !v.archived);
+        draw();
+        return h("div", { class: "notice notice-info" },
+          "Saved filters still use the old names. ",
+          h("a", { class: "btn btn-primary btn-sm", href: "#/filters" }, "Update filters →"));
+      },
+    });
   });
-  // After renaming, reload the dropdown names without wiping the results panel.
-  async function renameTabRefreshNames() {
-    const res = await state.jira.versionsFor(keys).catch(() => null);
-    if (res) {
-      names.splice(0, names.length, ...new Set(Object.values(res).filter(Array.isArray).flat().filter((v) => !v.archived).map((v) => v.name)));
-      names.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    }
-    draw();
-    sync();
-  }
-  draw();
-  sync();
-  put(host, 
-    errors.length ? notice("error", `Couldn't load: ${errors.join("; ")}`) : null,
-    h("div", { class: "card stack" },
-      rowsHost,
-      h("div", { class: "row" },
-        h("button", { class: "btn btn-sm", onclick: () => { rows.push({ old: "", new: "" }); draw(); sync(); } }, "＋ Add row"),
-        go),
+  const el = h("div", { class: "card stack" },
+    rowsHost,
+    h("div", { class: "row" },
+      h("button", { class: "btn btn-sm", onclick: () => { rows.push({ from: "", to: "" }); draw(); } }, "＋ Add row"),
+      go,
     ),
-    out,
   );
+  return { el, refresh(byKey) { names = versionIndex(byKey, keys, (v) => !v.archived); draw(); } };
 }
 
 // ---------------------------------------------------------------------- filters
 
 function pageFilters() {
-  const msg = h("div");
-  const out = h("div");
-  const namesInput = h("input", { name: "filters", placeholder: "Filter name 1, Filter name 2" });
-  let filters = [];
-  const rows = state.lastRenames.length ? state.lastRenames.map((r) => ({ old: r.old, new: r.new })) : [{ old: "", new: "" }];
+  // Mappings: from the last rename if there was one, else whatever was typed before.
+  const rows = state.lastRenames.length
+    ? state.lastRenames.map((r) => ({ old: r.from, new: r.to }))
+    : (pageFilters.rows ||= [{ old: "", new: "" }]);
+  pageFilters.rows = rows;
+  state.lastRenames = [];
+  const excluded = new Set(); // affected filters the user unticked
   const rowsHost = h("div", { class: "stack" });
-  const filtersHost = h("div");
-  const versionNames = h("datalist", { id: "version-names" });
-
-  // Suggest version names from the selected projects (cached, so cheap).
-  const keys = selectedList();
-  if (keys.length) {
-    state.jira.versionsFor(keys).then((res) => {
-      const all = new Set(Object.values(res).filter(Array.isArray).flat().map((v) => v.name));
-      for (const r of state.lastRenames) all.add(r.old);
-      put(versionNames, ...[...all].sort().map((n) => h("option", { value: n })));
-    }).catch(() => {});
-  }
+  const listHost = h("div");
+  const resultsHost = h("div");
+  const review = h("button", { class: "btn btn-primary" }, "Review changes");
+  const datalist = h("datalist", { id: "version-names" },
+    versionIndex(state.jira.peekVersions(selectedList()).byKey, selectedList()).map((v) => h("option", { value: v.name })));
 
   const mappings = () => {
     const m = {};
@@ -1049,121 +967,135 @@ function pageFilters() {
     }
     return m;
   };
+  const changes = () => {
+    const m = mappings();
+    if (!Object.keys(m).length || !state.filters) return [];
+    return state.filters.map((f) => ({ f, before: f.jql || "", after: applyMappings(f.jql || "", m) })).filter((c) => c.after !== c.before);
+  };
 
-  const drawRows = () => {
-    put(rowsHost, 
-      ...rows.map((r) =>
+  const drawRows = () =>
+    put(rowsHost,
+      rows.map((r) =>
         h("div", { class: "map-row" },
-          h("input", { "aria-label": "Old version", placeholder: "Old version, e.g. 2026Train1", list: "version-names", value: r.old, oninput: (e) => { r.old = e.target.value; } }),
+          h("input", { "aria-label": "Old version", placeholder: "Old version, e.g. 2026Train1", list: "version-names", value: r.old, oninput: (e) => { r.old = e.target.value; drawList(); } }),
           h("span", { class: "arrow", "aria-hidden": "true" }, "→"),
-          h("input", { "aria-label": "New version(s)", placeholder: "New version(s), comma separated", list: "version-names", value: r.new, oninput: (e) => { r.new = e.target.value; } }),
-          h("button", { class: "icon-btn", "aria-label": "Remove row", disabled: rows.length === 1, onclick: () => { rows.splice(rows.indexOf(r), 1); drawRows(); } }, "✕"),
+          h("input", { "aria-label": "New version(s)", placeholder: "New version(s), comma separated", list: "version-names", value: r.new, oninput: (e) => { r.new = e.target.value; drawList(); } }),
+          h("button", { class: "icon-btn", "aria-label": "Remove row", disabled: rows.length === 1, onclick: () => { rows.splice(rows.indexOf(r), 1); drawRows(); drawList(); } }, "✕"),
         ),
       ),
     );
-  };
 
-  const drawFilters = () => {
-    put(filtersHost, 
-      filters.length
-        ? h("ul", { class: "filter-list" },
-            filters.map((f) => h("li", {}, h("strong", {}, f.name), f.owner?.displayName ? h("span", { class: "muted small" }, ` · owner: ${f.owner.displayName}`) : null, h("code", { class: "jql" }, f.jql || "")))
-          )
+  function drawList() {
+    if (!state.filters) return;
+    const affected = changes();
+    const ids = new Set(affected.map((c) => c.f.id));
+    const others = state.filters.filter((f) => !ids.has(f.id));
+    const chosen = affected.filter((c) => !excluded.has(c.f.id));
+    review.disabled = !chosen.length;
+    review.textContent = chosen.length ? `Review ${plural(chosen.length, "filter")}` : "Review changes";
+    const item = (f, c) =>
+      h("li", { class: c ? "affected" : "" },
+        h("label", {},
+          h("input", { type: "checkbox", disabled: !c, checked: c && !excluded.has(f.id), onchange: (e) => { e.target.checked ? excluded.delete(f.id) : excluded.add(f.id); drawList(); } }),
+          h("strong", {}, f.name),
+          f.owner?.displayName ? h("span", { class: "muted small" }, ` · ${f.owner.displayName}`) : null,
+        ),
+        h("code", { class: "jql" }, f.jql || ""),
+      );
+    put(listHost,
+      Object.keys(mappings()).length
+        ? affected.length
+          ? h("ul", { class: "filter-list" }, affected.map((c) => item(c.f, c)))
+          : h("p", { class: "muted" }, "None of these filters use those versions.")
+        : h("p", { class: "muted" }, "Enter an old → new version above to see which filters use it."),
+      others.length
+        ? h("details", {}, h("summary", {}, `${plural(others.length, "filter")} not affected`), h("ul", { class: "filter-list" }, others.map((f) => item(f, null))))
         : null,
     );
-  };
+  }
 
-  const load = async (e) => {
-    e.preventDefault();
-    const wanted = splitList(namesInput.value);
-    if (!wanted.length) return;
-    const done = busy(e.target.querySelector("button[type=submit]"), "Loading…");
-    put(msg, );
-    put(out, );
-    const found = [];
-    const missing = [];
+  async function loadFilters(refresh = false) {
+    if (state.filters && !refresh) return drawList();
+    put(listHost, h("p", { class: "muted spinner" }, "Loading your filters…"));
     try {
-      for (const name of wanted) {
-        try {
-          const f = await withWake(() => state.jira.filterByName(name));
-          f ? found.push(f) : missing.push(name);
-        } catch (err) {
-          missing.push(`${name} (${err.message})`);
-        }
-      }
-      filters = found;
-      drawFilters();
-      if (missing.length) put(msg, notice("error", `Not found: ${missing.join(", ")}. Filter names must match exactly, and you must be able to see the filter.`));
-      else put(msg, notice("ok", `Loaded ${plural(found.length, "filter")}.`));
-      editor.hidden = !found.length;
-    } finally {
-      done();
+      const mine = await state.jira.myFilters();
+      const extra = (state.filters || []).filter((f) => !mine.some((m) => m.id === f.id));
+      state.filters = [...mine, ...extra];
+      drawList();
+    } catch (e) {
+      put(listHost, notice("error", e.message), h("button", { class: "btn", onclick: () => loadFilters(true) }, "Try again"));
     }
-  };
+  }
 
-  const preview = () => {
-    const m = mappings();
-    if (!Object.keys(m).length) return put(out, notice("error", "Add at least one old → new version."));
-    const changes = filters.map((f) => ({ f, before: f.jql || "", after: applyMappings(f.jql || "", m) }));
-    const changed = changes.filter((c) => c.after !== c.before);
-    const applyBtn = h("button", { class: "btn btn-primary", disabled: !changed.length }, changed.length ? `Apply to ${plural(changed.length, "filter")}` : "Nothing to change");
-    applyBtn.addEventListener("click", async () => {
-      const done = busy(applyBtn, "Updating…");
-      const panel = resultsPanel("Update filters");
-      put(out, panel.el);
-      for (const c of changed) {
-        try {
-          await state.jira.updateFilterJql(c.f, c.after);
-          c.f.jql = c.after;
-          panel.add("ok", `${c.f.name}: updated`);
-        } catch (err) {
-          const hint = err.status === 403 || err.status === 400 ? " (only the filter's owner can edit it)" : "";
-          panel.add("fail", `${c.f.name}: ${err.message}${hint}`);
+  const findInput = h("input", { type: "search", placeholder: "Exact filter name", "aria-label": "Add a filter by name" });
+  const find = h("form", { class: "toolbar", onsubmit: async (e) => {
+      e.preventDefault();
+      const name = findInput.value.trim();
+      if (!name) return;
+      const done = busy(e.target.querySelector("button"), "Finding…");
+      try {
+        const f = await state.jira.filterByName(name);
+        if (!f) toast(`No filter called "${name}" that you can see.`, "error");
+        else {
+          state.filters = [...(state.filters || []).filter((x) => x.id !== f.id), f];
+          findInput.value = "";
+          drawList();
         }
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        done();
       }
-      for (const c of changes) if (c.after === c.before) panel.add("skip", `${c.f.name}: no matching versions in its JQL`);
-      panel.done();
-      done();
-      drawFilters();
-    });
-    put(out, 
-      h("section", { class: "card" },
-        h("h3", {}, "Preview"),
-        changes.map((c) =>
-          h("div", { class: "diff" },
-            h("p", {}, h("strong", {}, c.f.name), c.after === c.before ? h("span", { class: "muted" }, " — no change") : null),
-            c.after !== c.before ? [h("div", { class: "diff-old" }, h("code", {}, c.before)), h("div", { class: "diff-new" }, h("code", {}, c.after))] : null,
-          ),
+    } }, findInput, h("button", { class: "btn btn-sm", type: "submit" }, "Add filter"));
+
+  review.addEventListener("click", async () => {
+    const chosen = changes().filter((c) => !excluded.has(c.f.id));
+    const ok = await dialog({
+      title: "Update filters",
+      wide: true,
+      body: chosen.map((c) =>
+        h("div", { class: "diff" },
+          h("p", {}, h("strong", {}, c.f.name)),
+          h("div", { class: "diff-old" }, h("code", {}, c.before)),
+          h("div", { class: "diff-new" }, h("code", {}, c.after)),
         ),
-        h("div", { class: "row" }, applyBtn),
       ),
-    );
-  };
+      buttons: [{ label: `Update ${plural(chosen.length, "filter")}`, value: true, primary: true }],
+    });
+    if (!ok) return;
+    const steps = chosen.map((c) => ({ text: c.f.name, c, request: { method: "PUT", path: `/rest/api/3/filter/${c.f.id}`, body: { name: c.f.name, jql: c.after } } }));
+    const panel = progressPanel("Update filters", steps.length);
+    put(resultsHost, panel.el);
+    const done = busy(review, "Updating…");
+    await state.jira.run(steps, (s, r) => {
+      if (r.ok) s.c.f.jql = s.c.after;
+      const hint = !r.ok && (r.error.status === 403 || r.error.status === 400) ? " (only the filter's owner can edit it)" : "";
+      panel.add(r.ok ? "ok" : "fail", r.ok ? `${s.text}: updated` : `${s.text}: ${r.error.message}${hint}`);
+    });
+    panel.finish();
+    done();
+    drawList();
+  });
 
-  const editor = h("section", { class: "card stack", hidden: true },
-    h("h2", {}, "Replace versions"),
-    state.lastRenames.length ? h("p", { class: "muted small" }, "Filled in from your last rename.") : null,
-    rowsHost,
-    h("div", { class: "row" },
-      h("button", { class: "btn btn-sm", onclick: () => { rows.push({ old: "", new: "" }); drawRows(); } }, "＋ Add row"),
-      h("button", { class: "btn btn-primary", onclick: preview }, "Preview changes"),
-    ),
-  );
   drawRows();
-
-  shell([
-    h("h1", {}, "🔍 Update filters"),
-    h("p", { class: "muted" }, "Swap old fix versions for new ones in saved filters' JQL. You'll see every change before it's applied."),
-    versionNames,
-    h("form", { class: "card stack", onsubmit: load },
-      field("Filter names (comma separated)", namesInput),
-      h("div", { class: "row" }, h("button", { class: "btn", type: "submit" }, "Load filters")),
+  shell(
+    h("div", { class: "page-head" }, h("h1", {}, "Filters"), h("button", { class: "link small", onclick: () => loadFilters(true) }, "Reload filters")),
+    h("p", { class: "muted" }, "Swap old fix versions for new ones in your saved filters' JQL. You'll see every change before it's applied."),
+    datalist,
+    h("section", { class: "card stack" },
+      h("h2", {}, "Replace versions"),
+      rowsHost,
+      h("button", { class: "btn btn-sm", onclick: () => { rows.push({ old: "", new: "" }); drawRows(); } }, "＋ Add row"),
     ),
-    msg,
-    filtersHost,
-    editor,
-    out,
-  ]);
+    h("section", { class: "card stack" },
+      h("div", { class: "card-head" }, h("h2", {}, "Your filters"), review),
+      h("p", { class: "muted small" }, "Filters you own or have starred. Someone else's? Add it by name:"),
+      find,
+      listHost,
+    ),
+    resultsHost,
+  );
+  loadFilters();
 }
 
 init().catch((e) => {

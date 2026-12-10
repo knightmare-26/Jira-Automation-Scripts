@@ -34,7 +34,9 @@ const jira = {
     TLS: [{ id: "2", name: "2026Train1", released: false, archived: false }, { id: "3", name: "2026Train10", released: false, archived: false }],
     CAS: [],
   },
-  filters: [{ id: "77", name: "Release board", jql: 'project in (AL, TLS) AND fixVersion = 2026Train1 AND summary ~ "2026Train1"', owner: { displayName: "Me" } }],
+  filters: [{ id: "77", name: "Release board", jql: 'project in (AL, TLS) AND fixVersion = 2026Train1 AND summary ~ "2026Train1"', owner: { displayName: "Me" }, mine: true },
+    { id: "78", name: "Team board", jql: "project = CAS AND fixVersion = 2026Train1", owner: { displayName: "Sam" } },
+    { id: "79", name: "Unrelated", jql: "project = AL", owner: { displayName: "Me" }, mine: true }],
 };
 const calls = [];
 function fakeJira({ method, path: p, query, body, creds }) {
@@ -55,6 +57,7 @@ function fakeJira({ method, path: p, query, body, creds }) {
     Object.assign(v, body);
     return { status: 200, ok: true, data: v };
   }
+  if (p === "/rest/api/3/filter/my") return { status: 200, ok: true, data: jira.filters.filter((f) => f.mine) };
   if (p === "/rest/api/3/filter/search") {
     const vals = jira.filters.filter((f) => f.name.toLowerCase().includes(query.filterName.toLowerCase()));
     return { status: 200, ok: true, data: { values: vals, isLast: true } };
@@ -72,13 +75,20 @@ const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message + " " + (e.stack || "")));
 page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
-page.on("dialog", (d) => d.accept());
+page.on("dialog", (d) => { errors.push(`native ${d.type()} dialog`); d.accept(); });
+let roundTrips = 0;
 await page.route("https://mock.supabase.test/**", async (route) => {
   const req = route.request();
   if (req.method() === "OPTIONS") return route.fulfill({ status: 200, headers: { "access-control-allow-origin": "*", "access-control-allow-headers": "*" } });
   const url = new URL(req.url());
   if (url.pathname === "/functions/v1/jira-proxy") {
     const body = req.postDataJSON();
+    roundTrips++;
+    if (body.action === "health") return route.fulfill({ status: 200, contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: JSON.stringify({ ok: true, database: "ready" }) });
+    if (body.action === "jira_batch") {
+      const results = body.requests.map((r) => fakeJira({ ...r, method: r.method || "GET", creds: body.creds }));
+      return route.fulfill({ status: 200, contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: JSON.stringify({ results }) });
+    }
     if (body.action === "jira") return route.fulfill({ status: 200, contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(fakeJira(body)) });
     return route.fulfill({ status: 200, contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: JSON.stringify({ ok: true }) });
   }
@@ -89,7 +99,7 @@ const shot = async (name) => SHOTS && page.screenshot({ path: path.join(SHOTS, `
 try {
   await page.goto(BASE);
   await page.getByRole("button", { name: /Try as a guest/ }).click();
-  await page.getByRole("heading", { name: /Jira connection/ }).waitFor();
+  await page.getByRole("heading", { name: "Jira connection" }).waitFor();
   await shot("1-config");
 
   // wrong token -> clear error, not saved
@@ -101,59 +111,90 @@ try {
   await page.getByLabel("API token").fill("tok-123");
   await page.getByRole("button", { name: "Save", exact: true }).click();
 
-  // projects: empty workspace -> add all -> select two
+  // empty workspace -> add all, then pick two projects on the Versions page
   await page.getByText("Your workspace is empty").waitFor();
-  await page.getByRole("button", { name: "Add all 3" }).click();
-  await page.locator("label.check", { hasText: "AL" }).first().click();
-  await page.locator("label.check", { hasText: "TLS" }).click();
-  await page.getByText("2 of 3 selected").waitFor();
-  await shot("2-projects");
-  await page.getByRole("link", { name: /Manage versions in 2 projects/ }).click();
+  await page.getByRole("button", { name: "Add all 3 projects" }).click();
+  await page.getByText("In your workspace (3)").waitFor();
+  await page.getByRole("link", { name: /Versions/ }).click();
+  await page.getByRole("button", { name: "Choose projects" }).first().click();
+  const picker = page.getByRole("dialog", { name: "Choose projects" });
+  await picker.locator("label.check", { hasText: "AL" }).first().click();
+  await picker.locator("label.check", { hasText: "TLS" }).click();
+  await picker.getByText("2 of 3 selected").waitFor();
+  await shot("2-picker");
+  await picker.getByRole("button", { name: "Use these projects" }).click();
+  await page.locator(".project-bar .chip", { hasText: "TLS" }).waitFor();
 
-  // create: one exists in AL+TLS (skipped), one new
-  await page.getByLabel(/Version names/).fill("2026Train1, 2026Train2");
+  // create: 2026Train1 exists in AL+TLS (skipped, and the page says so before you click), one new
+  await page.getByLabel("Version names").fill("2026Train1, 2026Train2");
+  await page.getByText(/“2026Train1” already exists in every project/).waitFor();
+  const before = roundTrips;
   await page.getByRole("button", { name: "Create 2 versions in 2 projects" }).click();
+  const preview = page.getByRole("dialog", { name: "Create versions" });
+  await preview.getByText("Skipping 2:").waitFor();
+  await shot("3-create-preview");
+  await preview.getByRole("button", { name: "Create 2" }).click();
   await page.getByText("2 done · 2 skipped").waitFor();
+  assert.equal(roundTrips - before, 2, "one batch read + one batch write");
   assert.ok(jira.versions.AL.some((v) => v.name === "2026Train2" && /Created by me@acme.com/.test(v.description)));
-  await shot("3-create");
+  await shot("4-create-done");
 
-  // release 2026Train2 in both
-  await page.getByRole("tab", { name: "Release / Archive" }).click();
-  await page.locator("label.check", { hasText: "2026Train2" }).click();
-  await page.getByRole("button", { name: /Release 1 version/ }).click();
+  // release 2026Train2 in both: list comes from the cache updated by the create
+  await page.getByRole("tab", { name: "Release & archive" }).click();
+  await page.locator(".version-row", { hasText: "2026Train2" }).click();
+  await page.getByRole("button", { name: "Release 1 version" }).click();
+  await page.getByRole("dialog", { name: "Release versions" }).getByRole("button", { name: "Release 2" }).click();
   await page.getByText("2 done").waitFor();
   assert.ok(jira.versions.TLS.find((v) => v.name === "2026Train2").released);
-  await shot("4-release");
+  assert.equal(await page.locator(".version-row", { hasText: "2026Train2" }).count(), 0, "released version leaves the Unreleased list");
+  await shot("5-release");
 
-  // rename 2026Train1 -> 2026Train1-final, then go to filters prefilled
+  // cancel leaves Jira alone
+  await page.locator(".version-row", { hasText: "2026Train10" }).click();
+  await page.getByRole("button", { name: "Archive 1 version" }).click();
+  await page.getByRole("dialog", { name: "Archive versions" }).getByRole("button", { name: "Cancel" }).click();
+  assert.ok(!jira.versions.TLS.find((v) => v.name === "2026Train10").archived);
+
+  // rename 2026Train1 -> 2026Train1-final, then hand off to filters
   await page.getByRole("tab", { name: "Rename" }).click();
   await page.getByLabel("Current name").selectOption("2026Train1");
   await page.getByLabel("New name").fill("2026Train1-final");
-  await page.getByRole("button", { name: /Rename 1 version in 2 projects/ }).click();
+  await page.getByRole("button", { name: "Rename 1 version" }).click();
+  await page.getByRole("dialog", { name: "Rename versions" }).getByRole("button", { name: "Rename 2" }).click();
   await page.getByText("2 done").waitFor();
   assert.equal(jira.versions.TLS.find((v) => v.id === "2").name, "2026Train1-final");
   assert.equal(jira.versions.TLS.find((v) => v.id === "3").name, "2026Train10", "must not touch 2026Train10");
-  await shot("5-rename");
-  await page.getByRole("link", { name: /Update filters with these renames/ }).click();
+  await shot("6-rename");
+  await page.getByRole("link", { name: /Update filters/ }).click();
 
-  await page.getByLabel(/Filter names/).fill("Release board, Missing filter");
-  await page.getByRole("button", { name: "Load filters" }).click();
-  await page.getByText(/Not found: Missing filter/).waitFor();
+  // filters: yours are listed; the affected one is ticked; add someone else's by name
   assert.equal(await page.getByLabel("Old version").inputValue(), "2026Train1");
-  await page.getByRole("button", { name: "Preview changes" }).click();
-  await page.locator(".diff-new").waitFor();
-  await shot("6-filters-preview");
-  await page.getByRole("button", { name: "Apply to 1 filter" }).click();
+  await page.locator(".filter-list li.affected", { hasText: "Release board" }).waitFor();
+  await page.getByLabel("Add a filter by name").fill("Missing filter");
+  await page.getByRole("button", { name: "Add filter" }).click();
+  await page.getByText(/No filter called "Missing filter"/).waitFor();
+  await page.getByLabel("Add a filter by name").fill("Team board");
+  await page.getByRole("button", { name: "Add filter" }).click();
+  await page.locator(".filter-list li.affected", { hasText: "Team board" }).waitFor();
+  await page.locator(".filter-list li.affected", { hasText: "Team board" }).getByRole("checkbox").uncheck();
+  await page.getByRole("button", { name: "Review 1 filter" }).click();
+  const diff = page.getByRole("dialog", { name: "Update filters" });
+  await diff.locator(".diff-new").waitFor();
+  await shot("7-filters-preview");
+  await diff.getByRole("button", { name: "Update 1 filter" }).click();
   await page.getByText("1 done").waitFor();
   assert.equal(jira.filters[0].jql, 'project in (AL, TLS) AND fixVersion = "2026Train1-final" AND summary ~ "2026Train1"');
+  assert.equal(jira.filters[1].jql, "project = CAS AND fixVersion = 2026Train1", "unticked filter left alone");
 
   // reload keeps guest mode + workspace + selection; the token lives in sessionStorage
   await page.reload();
-  await page.getByRole("heading", { name: /Update filters/ }).waitFor();
-  await page.getByRole("link", { name: /Projects/ }).click();
-  await page.getByText("2 of 3 selected").waitFor();
-  assert.deepEqual(errors, [], "no console errors");
-  console.log("E2E OK —", calls.length, "Jira calls");
+  await page.getByRole("heading", { name: "Filters", exact: true }).waitFor();
+  await page.getByRole("link", { name: /Versions/ }).click();
+  await page.locator(".project-bar .chip", { hasText: "TLS" }).waitFor();
+  await page.getByRole("tab", { name: "Release & archive" }).click();
+  await page.locator(".version-row", { hasText: "2026Train10" }).waitFor();
+  assert.deepEqual(errors, [], "no console errors, no native dialogs");
+  console.log("E2E OK —", calls.length, "Jira calls in", roundTrips, "round trips");
 } catch (e) {
   await page.screenshot({ path: "/tmp/claude-0/s/720271622229/scratchpad/e2e-fail.png", fullPage: true });
   console.error("console errors:", errors);
