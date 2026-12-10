@@ -230,40 +230,18 @@ function renderLanding() {
   history.replaceState(null, "", location.pathname);
   put(app(),
     h("main", { class: "landing" },
-      h("header", { class: "hero" },
-        h("p", { class: "wordmark" }, routeGlyph(), "Jira Version Manager"),
-        h("h1", {}, "One release train, every project it stops at."),
-        h("p", { class: "lead" }, "Create, release, archive, rename and merge fix versions across all the Jira projects that ship together. You see every change before it reaches Jira."),
-        h("div", { class: "cta" },
-          h("button", { class: "btn btn-primary btn-lg", onclick: () => renderAuth("signin") }, "Sign in"),
-          h("button", { class: "btn btn-lg", onclick: () => renderAuth("signup") }, "Create an account"),
-          h("button", { class: "btn btn-ghost btn-lg", onclick: enterGuest }, "Try without an account"),
-        ),
-        h("p", { class: "muted small" }, "Without an account, settings stay in this browser and your Jira token is forgotten when you close the tab."),
+      h("p", { class: "brand" }, "Jira Version Manager"),
+      h("h1", {}, "Manage fix versions across all your Jira projects at once"),
+      h("p", { class: "lead" }, "Create, release, archive, rename and merge versions in many projects in one go, and update the filters that use them. You see every change before it's made."),
+      h("div", { class: "cta" },
+        h("button", { class: "btn btn-primary", onclick: () => renderAuth("signin") }, "Sign in"),
+        h("button", { class: "btn", onclick: () => renderAuth("signup") }, "Create an account"),
+        h("button", { class: "btn btn-ghost", onclick: enterGuest }, "Try without an account"),
       ),
-      sampleTimetable(),
-      h("section", { class: "facts" },
-        h("div", {}, h("h2", {}, "Preview first"), h("p", {}, "Every batch shows what will change and what will be skipped. Nothing is sent to Jira until you confirm.")),
-        h("div", {}, h("h2", {}, "Saved selections"), h("p", {}, "Keep the groups of projects you release together and switch between them in one click.")),
-        h("div", {}, h("h2", {}, "Filters follow"), h("p", {}, "After a rename or merge, swap the old version for the new one in your saved filters.")),
-      ),
-      h("p", { class: "muted small" }, "Your Jira token is encrypted on the server and never sent back to the browser."),
+      h("p", { class: "muted small" }, "Without an account, settings stay in this browser and your Jira token is forgotten when you close the tab. Signed-in users' tokens are encrypted on the server and never sent back to the browser."),
     ),
   );
 }
-
-// The landing page's picture: the real thing the app shows, with made-up data.
-function sampleTimetable() {
-  const projects = ["APP", "WEB", "API", "OPS", "DATA"];
-  const trains = [["2026Train4", [1, 1, 1, 1, 1]], ["2026Train5", [1, 1, 1, 0, 1]], ["2026Train6", [1, 0, 1, 0, 0]]];
-  return h("figure", { class: "sample", "aria-label": "Example: three versions across five projects" },
-    timetable(projects, trains.map(([name, stops]) => ({ name, keys: projects.filter((_, i) => stops[i]) })), { sample: true }),
-    h("figcaption", { class: "muted small" }, "Each row is a version; a dot means the project has it."),
-  );
-}
-
-// A short piece of route line, used as the logo.
-const routeGlyph = () => h("span", { class: "glyph", "aria-hidden": "true" }, h("i"), h("i"), h("i"));
 
 function renderAuth(mode) {
   const msg = h("div");
@@ -344,7 +322,7 @@ function shell(...content) {
   put(app(),
     h("div", { class: "layout" },
       h("aside", { class: "sidebar" },
-        h("a", { href: "#/versions", class: "brand" }, routeGlyph(), "Version Manager"),
+        h("a", { href: "#/versions", class: "brand" }, "Jira Version Manager"),
         who,
         nav,
         state.connected ? savedSelections() : null,
@@ -653,45 +631,31 @@ async function pickProjects() {
   route();
 }
 
-// The selected projects, drawn as stations on one line: the batch actions stop at each of them.
 function projectBar(keys) {
-  return h("div", { class: "route-bar" },
+  return h("div", { class: "project-bar" },
+    h("span", { class: "muted small" }, "Projects"),
     keys.length
-      ? h("ol", { class: "route", "aria-label": "Selected projects" },
-          keys.map((k) => h("li", { class: "station", title: projectName(k) }, h("span", { class: "stop", "aria-hidden": "true" }), h("span", { class: "station-key" }, k))))
-      : h("p", { class: "muted" }, "No projects selected."),
-    h("div", { class: "route-actions" },
-      h("button", { class: "btn btn-sm", onclick: pickProjects }, keys.length ? "Change projects" : "Choose projects"),
+      ? h("ul", { class: "chips", "aria-label": "Selected projects" }, keys.map((k) => h("li", { class: "chip", title: projectName(k) }, k)))
+      : h("span", { class: "muted" }, "None selected"),
+    h("div", { class: "row tight push" },
+      h("button", { class: "btn btn-sm", onclick: pickProjects }, keys.length ? "Change" : "Choose projects"),
       !state.guest && keys.length ? h("button", { class: "btn btn-sm btn-ghost", onclick: saveShortcut }, "Save selection") : null,
     ),
   );
 }
 
-/**
- * Versions × projects grid. rows: [{ name, keys }]. With onToggle, each row is a checkbox.
- */
-function timetable(projects, rows, { picked, onToggle, sample = false } = {}) {
-  const grid = h("div", { class: `timetable ${sample ? "is-sample" : ""}`, role: sample ? null : "group" });
-  grid.style.setProperty("--cols", projects.length);
-  grid.append(h("div", { class: "tt-head", "aria-hidden": "true" },
-    h("span", {}), h("span", { class: "tt-name" }, "Version"),
-    projects.map((k) => h("span", { class: "tt-col", title: projectName(k) || k }, k))));
-  for (const r of rows) {
-    const where = r.keys.length === projects.length ? `all ${projects.length} projects` : r.keys.join(", ");
-    const on = projects.map((k) => r.keys.includes(k));
-    // the line joins neighbouring stops only
-    const cells = projects.map((k, i) => h("span", {
-      class: ["tt-cell", on[i] && "on", on[i] && on[i - 1] && "join-l", on[i] && on[i + 1] && "join-r"].filter(Boolean).join(" "),
-      title: on[i] ? `${k} has ${r.name}` : `Not in ${k}`,
-    }));
-    grid.append(onToggle
-      ? h("label", { class: "version-row tt-row" },
-          h("input", { type: "checkbox", name: "version", value: r.name, checked: picked.has(r.name), onchange: (e) => onToggle(r.name, e.target.checked) }),
-          h("span", { class: "version-name" }, r.name, h("span", { class: "sr-only" }, ` (${where})`)),
-          cells)
-      : h("div", { class: "tt-row" }, h("span", {}), h("span", { class: "version-name" }, r.name), cells));
-  }
-  return grid;
+/** Selectable version rows: name, and which of the selected projects have it. */
+function versionRows(projects, rows, picked, onToggle) {
+  return h("div", { class: "version-list" },
+    rows.map((r) =>
+      h("label", { class: "version-row" },
+        h("input", { type: "checkbox", name: "version", value: r.name, checked: picked.has(r.name), onchange: (e) => onToggle(r.name, e.target.checked) }),
+        h("span", { class: "version-name" }, r.name),
+        h("span", { class: "version-where", title: r.keys.join(", ") },
+          r.keys.length === projects.length ? `All ${projects.length} projects` : r.keys.join(", ")),
+      ),
+    ),
+  );
 }
 
 function pageVersions() {
@@ -895,7 +859,7 @@ function statusTab(keys, resultsHost) {
       loading && !rows.length
         ? h("p", { class: "muted spinner" }, "Loading versions…")
         : list.length
-          ? timetable(keys, list, { picked: s.picked, onToggle: (name, on) => { on ? s.picked.add(name) : s.picked.delete(name); sync(); } })
+          ? versionRows(keys, list, s.picked, (name, on) => { on ? s.picked.add(name) : s.picked.delete(name); sync(); })
           : h("p", { class: "muted" }, rows.length ? "No match." : view.empty),
     );
     sync();

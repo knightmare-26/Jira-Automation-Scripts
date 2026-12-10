@@ -132,7 +132,7 @@ try {
   await picker.getByText("2 of 3 selected").waitFor();
   await shot("2-picker");
   await picker.getByRole("button", { name: "Use these projects" }).click();
-  await page.locator(".route .station", { hasText: "TLS" }).waitFor();
+  await page.locator(".project-bar .chip", { hasText: "TLS" }).waitFor();
 
   // create: 2026Train1 exists in AL+TLS (skipped, and the page says so before you click), one new
   await page.getByLabel("Version names").fill("2026Train1, 2026Train2");
@@ -238,7 +238,7 @@ try {
   await page.reload();
   await page.getByRole("heading", { name: "Filters", exact: true }).waitFor();
   await page.getByRole("link", { name: /Versions/ }).click();
-  await page.locator(".route .station", { hasText: "TLS" }).waitFor();
+  await page.locator(".project-bar .chip", { hasText: "TLS" }).waitFor();
   await page.getByRole("tab", { name: "Release & archive" }).click();
   await page.locator(".version-row", { hasText: "2026Train10" }).waitFor();
   assert.deepEqual(errors, [], "no console errors, no native dialogs");
