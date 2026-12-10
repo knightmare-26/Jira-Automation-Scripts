@@ -103,11 +103,11 @@ await page.route("https://mock.supabase.co/**", async (route) => {
   }
   return route.fulfill({ status: 404, body: "{}" });
 });
-const shot = async (name) => SHOTS && page.screenshot({ path: path.join(SHOTS, `${name}.png`), fullPage: true });
+const shot = async (name) => { if (!SHOTS) return; await page.waitForTimeout(300); await page.screenshot({ path: path.join(SHOTS, `${name}.png`), fullPage: true }); };
 
 try {
   await page.goto(BASE);
-  await page.getByRole("button", { name: /Try as a guest/ }).click();
+  await page.getByRole("button", { name: /Try without an account/ }).click();
   await page.getByRole("heading", { name: "Jira connection" }).waitFor();
   await shot("1-config");
 
@@ -132,7 +132,7 @@ try {
   await picker.getByText("2 of 3 selected").waitFor();
   await shot("2-picker");
   await picker.getByRole("button", { name: "Use these projects" }).click();
-  await page.locator(".project-bar .chip", { hasText: "TLS" }).waitFor();
+  await page.locator(".route .station", { hasText: "TLS" }).waitFor();
 
   // create: 2026Train1 exists in AL+TLS (skipped, and the page says so before you click), one new
   await page.getByLabel("Version names").fill("2026Train1, 2026Train2");
@@ -143,7 +143,7 @@ try {
   await preview.getByText("Skipping 2:").waitFor();
   await shot("3-create-preview");
   await preview.getByRole("button", { name: "Create 2" }).click();
-  await page.getByText("2 done · 2 skipped").waitFor();
+  await page.getByText("2 done, 2 skipped").waitFor();
   assert.equal(roundTrips - before, 2, "one batch read + one batch write");
   assert.ok(jira.versions.AL.some((v) => v.name === "2026Train2" && /Created by me@acme.com/.test(v.description)));
   await shot("4-create-done");
@@ -231,14 +231,14 @@ try {
   assert.equal(merges.length, 2);
   assert.ok(!Object.values(jira.versions).flat().some((v) => v.name === "2026Train2"));
   assert.equal(await page.getByLabel("Merge", { exact: true }).locator("option", { hasText: "2026Train2" }).count(), 0, "merged version leaves the list");
-  await page.getByRole("link", { name: "Update filters →" }).click();
+  await page.getByRole("link", { name: "Update filters" }).click();
   assert.equal(await page.getByLabel("Old version").inputValue(), "2026Train2");
 
   // reload keeps guest mode + workspace + selection; the token lives in sessionStorage
   await page.reload();
   await page.getByRole("heading", { name: "Filters", exact: true }).waitFor();
   await page.getByRole("link", { name: /Versions/ }).click();
-  await page.locator(".project-bar .chip", { hasText: "TLS" }).waitFor();
+  await page.locator(".route .station", { hasText: "TLS" }).waitFor();
   await page.getByRole("tab", { name: "Release & archive" }).click();
   await page.locator(".version-row", { hasText: "2026Train10" }).waitFor();
   assert.deepEqual(errors, [], "no console errors, no native dialogs");
