@@ -6,7 +6,7 @@ import { fernetEncrypt, fernetDecrypt, decryptStoredToken } from "../supabase/fu
 const py = (code, ...args) => execFileSync("python3", ["-c", code, ...args]).toString().trim();
 const KEY = py("from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())");
 
-test("decrypts a token made by Python's cryptography (the old Streamlit app)", async () => {
+test("decrypts a token made by Python's cryptography (compatibility with Fernet.generate_key keys)", async () => {
   const tok = py("import sys; from cryptography.fernet import Fernet; print(Fernet(sys.argv[1].encode()).encrypt(b'ATATT-secret').decode())", KEY);
   assert.equal(await fernetDecrypt(KEY, tok), "ATATT-secret");
 });

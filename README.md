@@ -7,7 +7,7 @@ Batch-manage Jira fix versions across many projects: create, release, archive an
 - **Jira access:** the `jira-proxy` Supabase Edge Function (`supabase/functions/jira-proxy`). Jira Cloud doesn't accept calls from other websites, so the page calls the function and the function calls Jira. Signed-in users' API tokens are stored encrypted (Fernet) and are never sent back to the browser.
 - **Guest mode:** no account needed. Settings stay in your browser, and the token is kept only until the tab closes.
 
-The old Streamlit app is still in `Create-Release-Archive/` until the new site has replaced it. Jira tokens saved by it are not carried over: after the switch, everyone enters their API token once on the **Jira connection** page.
+This replaced an older Streamlit app (removed; it's in the git history before this change). Jira tokens saved by it were not carried over: everyone enters their API token once on the **Jira connection** page.
 
 ## One-time setup
 
