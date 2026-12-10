@@ -132,7 +132,7 @@ try {
   await page.locator(".shortcut", { hasText: "Release team" }).waitFor();
   assert.deepEqual(db.settings.shortcuts["Release team"].projects, ["TLS"]);
   await page.locator(".shortcut", { hasText: "Mobile" }).click();
-  await page.locator(".route .station", { hasText: "AL" }).waitFor();
+  await page.locator(".project-bar .chip", { hasText: "AL" }).waitFor();
 
   // Refresh: still signed in (session kept by supabase-js).
   await page.reload();
