@@ -88,11 +88,14 @@ export function createJira(api, { creds, cacheId, guard = (fn) => fn() }) {
   }
 
   // Keep the cache in step with a successful write, so the page needn't reload.
+  // step.removes: the id of a version the step deletes (a merge), which Jira doesn't echo back.
   function remember(step, data) {
     const hit = versionCache.get(step.key);
-    if (!hit || !data?.id) return;
-    const list = hit.list.filter((v) => String(v.id) !== String(data.id));
-    list.push(data);
+    if (!hit) return;
+    const gone = String(step.removes ?? data?.id ?? "");
+    if (!gone) return;
+    const list = hit.list.filter((v) => String(v.id) !== gone);
+    if (data?.id && !step.removes) list.push(data);
     versionCache.set(step.key, { at: hit.at, list });
   }
 

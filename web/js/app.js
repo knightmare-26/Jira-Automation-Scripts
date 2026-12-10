@@ -1,7 +1,7 @@
 import { createApi, ApiError } from "./api.js";
 import { createJira, VERSIONS_MAX_AGE_MS } from "./jira.js";
 import { applyMappings } from "./jql.js";
-import { planCreate, planStatus, planRename, versionIndex } from "./plan.js";
+import { planCreate, planStatus, planRename, planMerge, versionIndex } from "./plan.js";
 import {
   h, put, $, plural, splitList, ago, notice, field, tabBar, busy,
   dialog, confirmDialog, promptDialog, toast, progressPanel,
@@ -25,8 +25,9 @@ const state = {
   // per-page UI state, kept across re-renders and background refreshes
   versionsTab: "create",
   create: { names: "", start: "", release: "" },
-  status: { released: false, search: "", picked: new Set() },
+  status: { view: "open", search: "", picked: new Set() },
   renames: [{ from: "", to: "" }],
+  merge: { from: "", to: "" },
 };
 
 const app = () => $("#app");
@@ -128,7 +129,7 @@ function resetState() {
   Object.assign(state, {
     user: null, guest: false, creds: { base_url: "", email: "", has_token: false, token: "" }, connected: false,
     projects: null, managed: [], shortcuts: {}, selected: new Set(), lastRenames: [], filters: null,
-    create: { names: "", start: "", release: "" }, status: { released: false, search: "", picked: new Set() }, renames: [{ from: "", to: "" }],
+    create: { names: "", start: "", release: "" }, status: { view: "open", search: "", picked: new Set() }, renames: [{ from: "", to: "" }], merge: { from: "", to: "" },
   });
   state.jira?.forgetAll();
   localStorage.removeItem("jvm:mode");
@@ -676,6 +677,7 @@ function pageVersions() {
     create: () => createTab(keys, resultsHost),
     status: () => statusTab(keys, resultsHost),
     rename: () => renameTab(keys, resultsHost),
+    merge: () => mergeTab(keys, resultsHost),
   };
   const tab = tabs[state.versionsTab]();
   const refreshView = () => {
@@ -703,7 +705,7 @@ function pageVersions() {
   shell(
     h("div", { class: "page-head" }, h("h1", {}, "Versions"), freshness),
     projectBar(keys),
-    tabBar([["create", "Create"], ["status", "Release & archive"], ["rename", "Rename"]], state.versionsTab, (t) => {
+    tabBar([["create", "Create"], ["status", "Release & archive"], ["rename", "Rename"], ["merge", "Merge"]], state.versionsTab, (t) => {
       state.versionsTab = t;
       route();
     }),
@@ -720,7 +722,7 @@ function pageVersions() {
  * Shared flow for every batch action: read fresh versions, build the plan, preview it, run it.
  * plan(byKey) returns steps (see plan.js). Returns the steps that succeeded.
  */
-async function runPlanned({ keys, title, verb, button, resultsHost, plan, after }) {
+async function runPlanned({ keys, title, verb, button, resultsHost, plan, after, warning, danger = false }) {
   const done = busy(button, "Checking Jira…");
   let loaded;
   try {
@@ -748,9 +750,10 @@ async function runPlanned({ keys, title, verb, button, resultsHost, plan, after 
       h("p", {}, h("strong", {}, `${verb} ${plural(todo.length, "version")}`), ` in ${plural(new Set(todo.map((s) => s.key)).size, "project")}.`),
       list(todo, "plan-do"),
       skipped.length ? [h("p", { class: "muted" }, `Skipping ${skipped.length}:`), list(skipped, "plan-skip")] : null,
+      warning ? notice("error", warning) : null,
       failedReads.length ? notice("error", `Couldn't read ${failedReads.map(([k]) => k).join(", ")}; they'll be left alone.`) : null,
     ],
-    buttons: [{ label: `${verb} ${todo.length}`, value: true, primary: true }],
+    buttons: [{ label: `${verb} ${todo.length}`, value: true, primary: true, danger }],
   });
   if (!ok) return [];
 
@@ -808,21 +811,38 @@ function createTab(keys, resultsHost) {
   return { el, refresh(data) { byKey = data; sync(); } };
 }
 
+// Which versions each view lists, and what you can do to them there.
+const STATUS_VIEWS = {
+  open: { label: "Unreleased", include: (v) => !v.archived && !v.released, actions: ["release", "archive"], empty: "No unreleased versions." },
+  released: { label: "Released", include: (v) => !v.archived && v.released, actions: ["unrelease", "archive"], empty: "No released versions." },
+  archived: { label: "Archived", include: (v) => v.archived, actions: ["unarchive"], empty: "No archived versions." },
+};
+const STATUS_ACTIONS = {
+  release: { verb: "Release", primary: true },
+  unrelease: { verb: "Unrelease" },
+  archive: { verb: "Archive" },
+  unarchive: { verb: "Unarchive", primary: true },
+};
+
 function statusTab(keys, resultsHost) {
   const s = state.status;
+  const view = STATUS_VIEWS[s.view] || STATUS_VIEWS.open;
   const search = h("input", { type: "search", placeholder: "Filter versions…", "aria-label": "Filter versions", value: s.search });
   const listHost = h("div");
   const count = h("span", { class: "muted small" });
-  const relBtn = h("button", { class: "btn btn-primary" }, "Release");
-  const arcBtn = h("button", { class: "btn" }, "Archive");
+  const buttons = view.actions.map((kind) => {
+    const { verb, primary } = STATUS_ACTIONS[kind];
+    const b = h("button", { class: `btn ${primary ? "btn-primary" : ""}` }, verb);
+    b.addEventListener("click", act(kind));
+    return [b, verb];
+  });
   let rows = [];
-  const include = (v) => !v.archived && v.released === s.released;
   const sync = () => {
     for (const n of s.picked) if (!rows.some((r) => r.name === n)) s.picked.delete(n);
-    relBtn.hidden = s.released;
-    relBtn.disabled = arcBtn.disabled = !s.picked.size;
-    relBtn.textContent = s.picked.size ? `Release ${plural(s.picked.size, "version")}` : "Release";
-    arcBtn.textContent = s.picked.size ? `Archive ${plural(s.picked.size, "version")}` : "Archive";
+    for (const [b, verb] of buttons) {
+      b.disabled = !s.picked.size;
+      b.textContent = s.picked.size ? `${verb} ${plural(s.picked.size, "version")}` : verb;
+    }
   };
   const visible = () => rows.filter((r) => !s.search || r.name.toLowerCase().includes(s.search.toLowerCase()));
   const draw = (loading) => {
@@ -842,33 +862,33 @@ function statusTab(keys, resultsHost) {
                 ),
               ),
             )
-          : h("p", { class: "muted" }, rows.length ? "No match." : s.released ? "No released versions waiting to be archived." : "No unreleased versions."),
+          : h("p", { class: "muted" }, rows.length ? "No match." : view.empty),
     );
     sync();
   };
   search.addEventListener("input", () => { s.search = search.value.trim(); draw(); });
   const setAll = (on) => { for (const r of visible()) on ? s.picked.add(r.name) : s.picked.delete(r.name); draw(); };
 
-  const act = (kind) => async (e) => {
-    const names = [...s.picked];
-    const ok = await runPlanned({
-      keys, title: kind === "release" ? "Release versions" : "Archive versions", verb: kind === "release" ? "Release" : "Archive",
-      button: e.currentTarget, resultsHost,
-      plan: (fresh) => planStatus(kind, fresh, keys, names, { today: today(), note }),
-    });
-    if (ok.length) {
-      s.picked.clear();
-      rows = versionIndex(state.jira.peekVersions(keys).byKey, keys, include);
-      draw();
-    }
-  };
-  relBtn.addEventListener("click", act("release"));
-  arcBtn.addEventListener("click", act("archive"));
+  function act(kind) {
+    const { verb } = STATUS_ACTIONS[kind];
+    return async (e) => {
+      const names = [...s.picked];
+      const ok = await runPlanned({
+        keys, title: `${verb} versions`, verb, button: e.currentTarget, resultsHost,
+        plan: (fresh) => planStatus(kind, fresh, keys, names, { today: today(), note }),
+      });
+      if (ok.length) {
+        s.picked.clear();
+        rows = versionIndex(state.jira.peekVersions(keys).byKey, keys, view.include);
+        draw();
+      }
+    };
+  }
 
   const el = h("div", { class: "card stack" },
     h("div", { class: "toolbar" },
-      tabBar([["open", "Unreleased"], ["released", "Released"]], s.released ? "released" : "open", (t) => {
-        s.released = t === "released";
+      tabBar(Object.entries(STATUS_VIEWS).map(([id, v]) => [id, v.label]), s.view, (t) => {
+        s.view = t;
         s.picked.clear();
         route();
       }, { small: true }),
@@ -878,9 +898,64 @@ function statusTab(keys, resultsHost) {
       count,
     ),
     listHost,
-    h("div", { class: "row" }, relBtn, arcBtn, h("span", { class: "muted small" }, "You'll see the full list before anything changes.")),
+    h("div", { class: "row" }, buttons.map(([b]) => b), h("span", { class: "muted small" }, "You'll see the full list before anything changes.")),
   );
-  return { el, refresh(byKey, loading) { rows = versionIndex(byKey, keys, include); draw(loading); } };
+  return { el, refresh(byKey, loading) { rows = versionIndex(byKey, keys, view.include); draw(loading); } };
+}
+
+function mergeTab(keys, resultsHost) {
+  const m = state.merge;
+  const fromSel = h("select", { "aria-label": "Merge", onchange: (e) => { m.from = e.target.value; sync(); } });
+  const toSel = h("select", { "aria-label": "Into", onchange: (e) => { m.to = e.target.value; sync(); } });
+  const go = h("button", { class: "btn btn-danger" }, "Merge");
+  const hint = h("p", { class: "muted small" });
+  let names = [];
+  const options = (sel, value, placeholder) =>
+    put(sel, h("option", { value: "" }, names.length ? placeholder : "Loading…"),
+      names.map((n) => h("option", { value: n.name, selected: n.name === value }, `${n.name}  (${n.keys.length}/${keys.length})`)));
+  const sync = () => {
+    const where = (name) => names.find((n) => n.name === name)?.keys || [];
+    const both = where(m.from).filter((k) => where(m.to).includes(k));
+    go.disabled = !m.from || !m.to || m.from === m.to;
+    go.textContent = go.disabled ? "Merge" : `Merge ${m.from} into ${m.to}`;
+    hint.textContent = go.disabled ? "" :
+      both.length ? `Both exist in ${both.length === keys.length ? "every project" : both.join(", ")}.${both.length < where(m.from).length ? ` Projects without "${m.to}" are skipped.` : ""}`
+        : `No selected project has both versions, so nothing would change.`;
+  };
+  go.addEventListener("click", async () => {
+    const { from, to } = m;
+    await runPlanned({
+      keys, title: "Merge versions", verb: "Merge", button: go, resultsHost, danger: true,
+      warning: `Issues with fix version "${from}" move to "${to}", then "${from}" is deleted. This can't be undone.`,
+      plan: (fresh) => planMerge(fresh, keys, from, to),
+      after: (succeeded) => {
+        if (!succeeded.length) return null;
+        state.lastRenames = [{ from, to }];
+        m.from = "";
+        names = versionIndex(state.jira.peekVersions(keys).byKey, keys);
+        options(fromSel, m.from, "Version to merge…");
+        sync();
+        return h("div", { class: "notice notice-info" },
+          `Saved filters may still mention "${from}". `,
+          h("a", { class: "btn btn-primary btn-sm", href: "#/filters" }, "Update filters →"));
+      },
+    });
+  });
+  const el = h("div", { class: "card stack" },
+    h("p", {}, "Move every issue from one version to another, then delete the first one, in each selected project. Jira's ", h("em", {}, "Merge"), ", across projects."),
+    h("div", { class: "map-row merge-row" }, fromSel, h("span", { class: "arrow", "aria-hidden": "true" }, "into"), toSel),
+    hint,
+    h("div", { class: "row" }, go),
+  );
+  return {
+    el,
+    refresh(byKey) {
+      names = versionIndex(byKey, keys);
+      options(fromSel, m.from, "Version to merge…");
+      options(toSel, m.to, "Merge into…");
+      sync();
+    },
+  };
 }
 
 function renameTab(keys, resultsHost) {
