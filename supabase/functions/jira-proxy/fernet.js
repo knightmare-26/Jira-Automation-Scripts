@@ -55,13 +55,15 @@ export async function fernetDecrypt(keyB64, token) {
   return dec.decode(await crypto.subtle.decrypt({ name: "AES-CBC", iv }, encryption, ct));
 }
 
-/** Like the Python app: a value that isn't a Fernet token is an old plaintext token. */
+/**
+ * The saved token, or null when it can't be read with this key (for example a token saved by the
+ * old Streamlit app under a different key). Null means "no usable token": the user enters it again.
+ */
 export async function decryptStoredToken(keyB64, stored) {
-  if (!stored) return stored;
-  if (!keyB64) return stored;
+  if (!stored || !keyB64) return null;
   try {
     return await fernetDecrypt(keyB64, stored);
   } catch {
-    return stored;
+    return null;
   }
 }

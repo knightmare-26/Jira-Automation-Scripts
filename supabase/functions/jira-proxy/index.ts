@@ -4,10 +4,10 @@
 //  - Logged-in users: reads their saved Jira token from the database and decrypts it here, so the
 //    token never goes back to the browser after it's saved.
 //  - Guests: forward the credentials they typed for this one request; nothing is stored.
-//  - Login by username or email, sign-up, and saving credentials (encrypted with the same Fernet
-//    key as the old Streamlit app, so existing saved tokens keep working).
+//  - Login by username or email, sign-up, and saving credentials (Fernet-encrypted).
 //
-// Secrets (supabase secrets set …): ENCRYPTION_KEY (required for saving tokens).
+// Secrets (supabase secrets set …): ENCRYPTION_KEY (a Fernet key; required). Tokens it can't
+// decrypt (e.g. saved by the old Streamlit app) count as not saved, so users enter them again.
 // Optional: ALLOWED_ORIGINS (comma-separated, e.g. https://you.github.io), JIRA_HOST_SUFFIXES.
 // SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 
@@ -115,13 +115,15 @@ async function signup(body: any) {
 async function savedCredentials(userId: string) {
   const { data, error } = await admin.from("jira_credentials").select("base_url, email, encrypted_token").eq("user_id", userId).maybeSingle();
   if (error) throw new HttpError(503, "Database unavailable.");
-  return data;
+  if (!data) return null;
+  // token: the decrypted token, or null if none is saved or it can't be read with the current key.
+  return { base_url: data.base_url, email: data.email, token: await decryptStoredToken(ENCRYPTION_KEY, data.encrypted_token) };
 }
 
 async function getCredentials(req: Request) {
   const user = await requireUser(req);
   const row = await savedCredentials(user.id);
-  return { base_url: row?.base_url || "", email: row?.email || user.email || "", has_token: !!row?.encrypted_token };
+  return { base_url: row?.base_url || "", email: row?.email || user.email || "", has_token: !!row?.token };
 }
 
 async function saveCredentials(req: Request, body: any) {
@@ -136,7 +138,7 @@ async function saveCredentials(req: Request, body: any) {
     row.encrypted_token = await fernetEncrypt(ENCRYPTION_KEY, token);
   } else {
     const existing = await savedCredentials(user.id);
-    if (!existing?.encrypted_token) throw new HttpError(400, "Enter your Jira API token.");
+    if (!existing?.token) throw new HttpError(400, "Enter your Jira API token.");
   }
   const { error } = await admin.from("jira_credentials").upsert(row, { onConflict: "user_id" });
   if (error) throw new HttpError(500, "Couldn't save your Jira settings.");
@@ -155,15 +157,15 @@ async function jira(req: Request, body: any) {
     if (!token && body.creds.use_saved_token) {
       const user = await requireUser(req);
       const row = await savedCredentials(user.id);
-      token = (await decryptStoredToken(ENCRYPTION_KEY, row?.encrypted_token || "")) || "";
+      token = row?.token || "";
     }
   } else {
     const user = await requireUser(req);
     const row = await savedCredentials(user.id);
-    if (!row?.base_url || !row?.encrypted_token) throw new HttpError(412, "Set up your Jira connection on the Config page first.");
+    if (!row?.base_url || !row?.token) throw new HttpError(412, "Enter your Jira API token on the Jira connection page.");
     base = normaliseBaseUrl(row.base_url, HOST_SUFFIXES);
     email = row.email;
-    token = (await decryptStoredToken(ENCRYPTION_KEY, row.encrypted_token)) || "";
+    token = row.token;
   }
   if (!email || !token) throw new HttpError(400, "Jira email and API token are required.");
 

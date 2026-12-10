@@ -16,9 +16,11 @@ test("Python can decrypt what we encrypt", async () => {
   assert.equal(py("import sys; from cryptography.fernet import Fernet; print(Fernet(sys.argv[1].encode()).decrypt(sys.argv[2].encode()).decode())", KEY, tok), "héllo token");
 });
 
-test("wrong key fails; stored plaintext passes through", async () => {
+test("wrong key fails; unreadable or old plaintext tokens count as not saved", async () => {
   const other = py("from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())");
   const tok = await fernetEncrypt(KEY, "x");
   await assert.rejects(fernetDecrypt(other, tok));
-  assert.equal(await decryptStoredToken(KEY, "plain-old-token"), "plain-old-token");
+  assert.equal(await decryptStoredToken(KEY, "plain-old-token"), null);
+  assert.equal(await decryptStoredToken(other, tok), null);
+  assert.equal(await decryptStoredToken(KEY, tok), "x");
 });

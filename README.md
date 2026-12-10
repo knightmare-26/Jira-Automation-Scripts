@@ -4,10 +4,10 @@ Batch-manage Jira fix versions across many projects: create, release, archive an
 
 - **Site:** a static page on GitHub Pages (`web/`), plain HTML/JS, no build step.
 - **Login and saved settings:** Supabase Auth and the existing `profiles` / `user_settings` tables, protected by row-level security.
-- **Jira access:** the `jira-proxy` Supabase Edge Function (`supabase/functions/jira-proxy`). Jira Cloud doesn't accept calls from other websites, so the page calls the function and the function calls Jira. Signed-in users' API tokens are stored encrypted, using the same Fernet key as the old Streamlit app, and are never sent back to the browser.
+- **Jira access:** the `jira-proxy` Supabase Edge Function (`supabase/functions/jira-proxy`). Jira Cloud doesn't accept calls from other websites, so the page calls the function and the function calls Jira. Signed-in users' API tokens are stored encrypted (Fernet) and are never sent back to the browser.
 - **Guest mode:** no account needed. Settings stay in your browser, and the token is kept only until the tab closes.
 
-The old Streamlit app is still in `Create-Release-Archive/` until the new site has replaced it.
+The old Streamlit app is still in `Create-Release-Archive/` until the new site has replaced it. Jira tokens saved by it are not carried over: after the switch, everyone enters their API token once on the **Jira connection** page.
 
 ## One-time setup
 
@@ -23,7 +23,7 @@ Supabase dashboard → **SQL Editor** → paste `supabase/migrations/20261210000
 | Kind | Name | Value |
 |---|---|---|
 | Secret | `SUPABASE_ACCESS_TOKEN` | Supabase dashboard → Account → Access Tokens |
-| Secret | `ENCRYPTION_KEY` | The `ENCRYPTION_KEY` from the Streamlit app's secrets. Use the same key so saved tokens keep working. |
+| Secret | `ENCRYPTION_KEY` | A new key: run `python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
 | Variable | `SUPABASE_PROJECT_REF` | The `abcd1234` in `https://abcd1234.supabase.co` |
 | Variable | `SUPABASE_URL` | `https://abcd1234.supabase.co` |
 | Variable | `SUPABASE_ANON_KEY` | Project Settings → API → `anon` `public` key (public by design) |
@@ -47,18 +47,18 @@ supabase secrets set --project-ref <ref> ENCRYPTION_KEY=<key> ALLOWED_ORIGINS=ht
 
 ```bash
 cp web/js/config.example.js web/js/config.js   # fill in SUPABASE_URL / SUPABASE_ANON_KEY
-npm run serve                                  # http://localhost:8000
+python3 -m http.server 8000 --directory web    # http://localhost:8000
 ```
 
 ## Tests
 
 ```bash
 npm install --no-save playwright@1 && npx playwright install chromium
-npm test
+node --test tests/*.test.mjs && node tests/e2e.mjs && node tests/e2e-auth.mjs
 ```
 
 - `tests/jql.test.mjs` covers filter JQL rewriting (`=`, `!=`, `in`, `not in`, quoting, no partial matches).
-- `tests/fernet.test.mjs` checks that tokens round-trip with Python's `cryptography` (the old app).
+- `tests/fernet.test.mjs` checks token encryption against Python's `cryptography`, and that unreadable tokens count as not saved.
 - `tests/proxy.test.mjs` checks the proxy only reaches `https://*.atlassian.net` and the endpoints the app uses.
 - `tests/e2e.mjs` and `tests/e2e-auth.mjs` drive the site in Chromium against a mocked Supabase and Jira: the guest flow, the signed-in flow, and the "waking up the database" banner.
 

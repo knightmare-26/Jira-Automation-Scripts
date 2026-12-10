@@ -1,8 +1,8 @@
 # Deploys the jira-proxy Edge Function and its secrets to Supabase.
 # Needs:
 #   secrets.SUPABASE_ACCESS_TOKEN  Supabase dashboard -> Account -> Access Tokens
-#   secrets.ENCRYPTION_KEY         the same Fernet key the Streamlit app used (st.secrets ENCRYPTION_KEY),
-#                                  so saved Jira tokens keep working
+#   secrets.ENCRYPTION_KEY         a Fernet key that encrypts saved Jira tokens; make one with
+#                                  python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 #   vars.SUPABASE_PROJECT_REF      the project ref (the "abcd1234" in https://abcd1234.supabase.co)
 #   vars.ALLOWED_ORIGINS           optional, e.g. https://knightmare-26.github.io
 name: Deploy Supabase Edge Function
