@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 
 const WEB = path.resolve(import.meta.dirname, "../web");
 const SHOTS = process.env.SHOTS || "";
-const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
 const server = http.createServer((req, res) => {
   let p = decodeURIComponent(new URL(req.url, "http://x").pathname);
   if (p === "/js/config.js") {

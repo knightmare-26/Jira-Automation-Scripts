@@ -226,19 +226,53 @@ async function signOut() {
   renderLanding();
 }
 
+const logo = (size = 28) => h("img", { class: "logo", src: "img/logo.svg", alt: "", width: size, height: size });
+
+function brandMark(tag = "div", attrs = {}) {
+  return h(tag, { ...attrs, class: `brand ${attrs.class || ""}`.trim() }, logo(), h("span", {}, "Jira Version Manager"));
+}
+
+// A small, static picture of a release train: what the app does, at a glance.
+function trainPreview() {
+  const stops = [
+    ["2026.1", "Released", "done", "AL · TLS · WEB"],
+    ["2026.2", "Released", "done", "AL · TLS · WEB"],
+    ["2026.3", "Next", "next", "AL · TLS · WEB"],
+    ["2026.4", "Planned", "", "AL · TLS"],
+  ];
+  return h("div", { class: "train", "aria-hidden": "true" },
+    h("div", { class: "train-head" }, h("span", {}, "Release train"), h("span", { class: "muted" }, "3 projects")),
+    h("ol", { class: "train-stops" },
+      stops.map(([name, status, cls, keys]) =>
+        h("li", { class: `stop ${cls}` },
+          h("span", { class: "stop-dot" }),
+          h("span", { class: "stop-name" }, name),
+          h("span", { class: "stop-keys" }, keys),
+          h("span", { class: `pill ${cls}` }, status),
+        ),
+      ),
+    ),
+  );
+}
+
 function renderLanding() {
   history.replaceState(null, "", location.pathname);
   put(app(),
     h("main", { class: "landing" },
-      h("p", { class: "brand" }, "Jira Version Manager"),
-      h("h1", {}, "Manage fix versions across all your Jira projects at once"),
-      h("p", { class: "lead" }, "Create, release, archive, rename and merge versions in many projects in one go, and update the filters that use them. You see every change before it's made."),
-      h("div", { class: "cta" },
-        h("button", { class: "btn btn-primary", onclick: () => renderAuth("signin") }, "Sign in"),
-        h("button", { class: "btn", onclick: () => renderAuth("signup") }, "Create an account"),
-        h("button", { class: "btn btn-ghost", onclick: enterGuest }, "Try without an account"),
+      h("header", { class: "landing-top" }, brandMark()),
+      h("div", { class: "landing-grid" },
+        h("div", {},
+          h("h1", {}, "Manage fix versions across all your Jira projects at once"),
+          h("p", { class: "lead" }, "Create, release, archive, rename and merge versions in many projects in one go, and update the filters that use them. You see every change before it's made."),
+          h("div", { class: "cta" },
+            h("button", { class: "btn btn-primary", onclick: () => renderAuth("signin") }, "Sign in"),
+            h("button", { class: "btn", onclick: () => renderAuth("signup") }, "Create an account"),
+            h("button", { class: "btn btn-ghost", onclick: enterGuest }, "Try without an account"),
+          ),
+          h("p", { class: "muted small" }, "Without an account, settings stay in this browser and your Jira token is forgotten when you close the tab. Signed-in users' tokens are encrypted on the server and never sent back to the browser."),
+        ),
+        trainPreview(),
       ),
-      h("p", { class: "muted small" }, "Without an account, settings stay in this browser and your Jira token is forgotten when you close the tab. Signed-in users' tokens are encrypted on the server and never sent back to the browser."),
     ),
   );
 }
@@ -279,7 +313,7 @@ function renderAuth(mode) {
   );
   put(app(),
     h("main", { class: "center card narrow" },
-      h("button", { class: "link back", onclick: renderLanding }, "← Back"),
+      h("div", { class: "row" }, h("button", { class: "link back", onclick: renderLanding }, "← Back"), brandMark("div", { class: "push brand-sm" })),
       h("h1", {}, mode === "signin" ? "Welcome back" : "Create your account"),
       tabBar([["signin", "Sign in"], ["signup", "Create account"]], mode, renderAuth),
       msg,
@@ -322,7 +356,7 @@ function shell(...content) {
   put(app(),
     h("div", { class: "layout" },
       h("aside", { class: "sidebar" },
-        h("a", { href: "#/versions", class: "brand" }, "Jira Version Manager"),
+        brandMark("a", { href: "#/versions" }),
         who,
         nav,
         state.connected ? savedSelections() : null,
