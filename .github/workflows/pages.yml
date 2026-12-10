@@ -40,7 +40,7 @@ jobs:
           node -e 'const c={SUPABASE_URL:process.env.SUPABASE_URL||"",SUPABASE_ANON_KEY:process.env.SUPABASE_ANON_KEY||""};
             require("fs").writeFileSync("web/js/config.js","export default "+JSON.stringify(c,null,2)+";\n")'
 
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v3
         with:
           path: web
