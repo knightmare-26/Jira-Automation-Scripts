@@ -13,11 +13,11 @@ test("only https Jira Cloud sites are accepted", () => {
 
 test("only the endpoints the app uses are proxied", () => {
   for (const [m, p] of [["GET", "/rest/api/3/myself"], ["GET", "/rest/api/3/project/search"], ["GET", "/rest/api/3/project/AL/versions"],
-    ["POST", "/rest/api/3/version"], ["PUT", "/rest/api/3/version/123"], ["GET", "/rest/api/3/filter/search"], ["GET", "/rest/api/3/filter/my"], ["PUT", "/rest/api/3/filter/77"]]) {
+    ["POST", "/rest/api/3/version"], ["PUT", "/rest/api/3/version/123"], ["PUT", "/rest/api/3/version/1/mergeto/2"], ["GET", "/rest/api/3/filter/search"], ["GET", "/rest/api/3/filter/my"], ["PUT", "/rest/api/3/filter/77"]]) {
     assert.equal(checkRequest(m, p), m);
   }
   for (const [m, p] of [["DELETE", "/rest/api/3/version/1"], ["GET", "/rest/api/3/user/search"], ["GET", "/rest/api/3/project/../../admin"],
-    ["GET", "/rest/api/3/version/1?x=1"], ["GET", "https://evil.com/rest/api/3/myself"], ["POST", "/rest/api/3/issue"]]) {
+    ["GET", "/rest/api/3/version/1?x=1"], ["GET", "https://evil.com/rest/api/3/myself"], ["POST", "/rest/api/3/issue"], ["PUT", "/rest/api/3/version/1/mergeto/x"]]) {
     assert.throws(() => checkRequest(m, p), undefined, `${m} ${p}`);
   }
 });

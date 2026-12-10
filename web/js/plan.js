@@ -26,22 +26,30 @@ export function planCreate(byKey, keys, names, { startDate, releaseDate, note = 
   return steps;
 }
 
-/** kind: "release" | "archive". Projects that don't have the version are left out. */
+// What each status change needs from the version, and what it sends to Jira.
+const STATUS_CHANGES = {
+  release: { skipIf: (v) => v.released && "already released", body: (today) => ({ released: true, releaseDate: today }), note: "Released" },
+  unrelease: { skipIf: (v) => !v.released && "not released", body: () => ({ released: false }), note: "Unreleased" },
+  archive: { skipIf: (v) => v.archived && "already archived", body: () => ({ archived: true }), note: "Archived" },
+  unarchive: { skipIf: (v) => !v.archived && "not archived", body: () => ({ archived: false }), note: "Unarchived" },
+};
+
+/** kind: "release" | "unrelease" | "archive" | "unarchive". Projects without the version are left out. */
 export function planStatus(kind, byKey, keys, names, { today, note = (s) => s } = {}) {
+  const change = STATUS_CHANGES[kind];
+  if (!change) throw new Error(`Unknown status change: ${kind}`);
   const steps = [];
   for (const key of keys) {
     for (const name of names) {
       const v = (byKey[key] || []).find((x) => x.name === name);
       if (!v) continue;
-      if (kind === "release" && v.released) steps.push({ key, text: `${key}: ${name}`, skip: "already released" });
-      else if (kind === "archive" && v.archived) steps.push({ key, text: `${key}: ${name}`, skip: "already archived" });
-      else {
-        const body =
-          kind === "release"
-            ? { released: true, releaseDate: today, description: appendNote(v.description, note("Released")) }
-            : { archived: true, description: appendNote(v.description, note("Archived")) };
-        steps.push({ key, text: `${key}: ${kind} ${name}`, request: { method: "PUT", path: versionPath(v), body } });
+      const skip = change.skipIf(v);
+      if (skip) {
+        steps.push({ key, text: `${key}: ${name}`, skip });
+        continue;
       }
+      const body = { ...change.body(today), description: appendNote(v.description, note(change.note)) };
+      steps.push({ key, text: `${key}: ${kind} ${name}`, request: { method: "PUT", path: versionPath(v), body } });
     }
   }
   return steps;
@@ -62,6 +70,25 @@ export function planRename(byKey, keys, renames, { note = (s) => s } = {}) {
       const body = { name: to, description: appendNote(v.description, note(`Renamed from "${from}"`)) };
       steps.push({ key, text: `${key}: ${from} → ${to}`, request: { method: "PUT", path: versionPath(v), body } });
     }
+  }
+  return steps;
+}
+
+/**
+ * Merge `from` into `to` in each project: Jira moves every issue's fix version to `to` and deletes
+ * `from`. Projects without `from` are left out; without `to`, skipped.
+ */
+export function planMerge(byKey, keys, from, to) {
+  const steps = [];
+  for (const key of keys) {
+    const list = byKey[key] || [];
+    const src = list.find((v) => v.name === from);
+    if (!src) continue;
+    const dst = list.find((v) => v.name === to);
+    const text = `${key}: ${from} → ${to}`;
+    if (!dst) steps.push({ key, text, skip: `no "${to}" in this project` });
+    else if (dst.id === src.id) steps.push({ key, text, skip: "same version" });
+    else steps.push({ key, text, removes: src.id, request: { method: "PUT", path: `/rest/api/3/version/${src.id}/mergeto/${dst.id}` } });
   }
   return steps;
 }

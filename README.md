@@ -1,6 +1,6 @@
 # Jira Version Manager
 
-Batch-manage Jira fix versions across many projects: create, release, archive and rename them, and update the saved filters that use them.
+Batch-manage Jira fix versions across many projects: create, release, unrelease, archive, unarchive, rename and merge them, and update the saved filters that use them.
 
 - **Site:** a static page on GitHub Pages (`web/`), plain HTML/JS, no build step.
 - **Login and saved settings:** Supabase Auth and the existing `profiles` / `user_settings` tables, protected by row-level security.

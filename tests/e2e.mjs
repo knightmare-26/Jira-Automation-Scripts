@@ -39,6 +39,7 @@ const jira = {
     { id: "79", name: "Unrelated", jql: "project = AL", owner: { displayName: "Me" }, mine: true }],
 };
 const calls = [];
+const merges = [];
 function fakeJira({ method, path: p, query, body, creds }) {
   calls.push(`${method} ${p}`);
   if (!creds || creds.token !== "tok-123") return { status: 401, ok: false, data: { errorMessages: ["Unauthorized"] } };
@@ -51,6 +52,14 @@ function fakeJira({ method, path: p, query, body, creds }) {
     const v = { id: String(nextId++), name: body.name, released: false, archived: false, description: body.description };
     jira.versions[body.project].push(v);
     return { status: 201, ok: true, data: v };
+  }
+  if ((m = p.match(/^\/rest\/api\/3\/version\/(\d+)\/mergeto\/(\d+)$/)) && method === "PUT") {
+    for (const list of Object.values(jira.versions)) {
+      const i = list.findIndex((x) => x.id === m[1]);
+      if (i >= 0) list.splice(i, 1);
+    }
+    merges.push(`${m[1]}->${m[2]}`);
+    return { status: 204, ok: true, data: null };
   }
   if ((m = p.match(/^\/rest\/api\/3\/version\/(\d+)$/)) && method === "PUT") {
     const v = Object.values(jira.versions).flat().find((x) => x.id === m[1]);
@@ -149,6 +158,27 @@ try {
   assert.equal(await page.locator(".version-row", { hasText: "2026Train2" }).count(), 0, "released version leaves the Unreleased list");
   await shot("5-release");
 
+  // unrelease it again from the Released view, then archive and unarchive it
+  await page.getByRole("tab", { name: "Released", exact: true }).click();
+  await page.locator(".version-row", { hasText: "2026Train2" }).click();
+  await page.getByRole("button", { name: "Unrelease 1 version" }).click();
+  await page.getByRole("dialog", { name: "Unrelease versions" }).getByRole("button", { name: "Unrelease 2" }).click();
+  await page.getByText("2 done").waitFor();
+  assert.ok(!jira.versions.AL.find((v) => v.name === "2026Train2").released);
+  assert.match(jira.versions.AL.find((v) => v.name === "2026Train2").description, /Unreleased by me@acme.com/);
+  await page.getByRole("tab", { name: "Unreleased" }).click();
+  await page.locator(".version-row", { hasText: "2026Train2" }).click();
+  await page.getByRole("button", { name: "Archive 1 version" }).click();
+  await page.getByRole("dialog", { name: "Archive versions" }).getByRole("button", { name: "Archive 2" }).click();
+  await page.getByText("2 done").waitFor();
+  await page.getByRole("tab", { name: "Archived" }).click();
+  await page.locator(".version-row", { hasText: "2026Train2" }).click();
+  await page.getByRole("button", { name: "Unarchive 1 version" }).click();
+  await page.getByRole("dialog", { name: "Unarchive versions" }).getByRole("button", { name: "Unarchive 2" }).click();
+  await page.getByText("2 done").waitFor();
+  assert.ok(!jira.versions.TLS.find((v) => v.name === "2026Train2").archived);
+  await page.getByRole("tab", { name: "Unreleased" }).click();
+
   // cancel leaves Jira alone
   await page.locator(".version-row", { hasText: "2026Train10" }).click();
   await page.getByRole("button", { name: "Archive 1 version" }).click();
@@ -185,6 +215,24 @@ try {
   await page.getByText("1 done").waitFor();
   assert.equal(jira.filters[0].jql, 'project in (AL, TLS) AND fixVersion = "2026Train1-final" AND summary ~ "2026Train1"');
   assert.equal(jira.filters[1].jql, "project = CAS AND fixVersion = 2026Train1", "unticked filter left alone");
+
+  // merge 2026Train2 into 2026Train1-final in both projects
+  await page.getByRole("link", { name: /Versions/ }).click();
+  await page.getByRole("tab", { name: "Merge" }).click();
+  await page.getByLabel("Merge", { exact: true }).selectOption("2026Train2");
+  await page.getByLabel("Into").selectOption("2026Train1-final");
+  await page.getByText("Both exist in every project.").waitFor();
+  await page.getByRole("button", { name: "Merge 2026Train2 into 2026Train1-final" }).click();
+  const mergeDlg = page.getByRole("dialog", { name: "Merge versions" });
+  await mergeDlg.getByText(/can't be undone/).waitFor();
+  await shot("8-merge-preview");
+  await mergeDlg.getByRole("button", { name: "Merge 2" }).click();
+  await page.getByText("2 done").waitFor();
+  assert.equal(merges.length, 2);
+  assert.ok(!Object.values(jira.versions).flat().some((v) => v.name === "2026Train2"));
+  assert.equal(await page.getByLabel("Merge", { exact: true }).locator("option", { hasText: "2026Train2" }).count(), 0, "merged version leaves the list");
+  await page.getByRole("link", { name: "Update filters →" }).click();
+  assert.equal(await page.getByLabel("Old version").inputValue(), "2026Train2");
 
   // reload keeps guest mode + workspace + selection; the token lives in sessionStorage
   await page.reload();

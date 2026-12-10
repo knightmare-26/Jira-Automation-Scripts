@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { planCreate, planStatus, planRename, versionIndex } from "../web/js/plan.js";
+import { planCreate, planStatus, planRename, planMerge, versionIndex } from "../web/js/plan.js";
 
 const byKey = {
   AL: [{ id: "1", name: "Train1", released: false, archived: false, description: "old" }],
@@ -37,12 +37,35 @@ test("planStatus archive", () => {
   assert.deepEqual(steps.map((s) => [s.key, s.request.body.archived]), [["TLS", true]]);
 });
 
+test("planStatus unrelease and unarchive skip versions not in that state", () => {
+  const data = { AL: [{ id: "1", name: "R", released: true, archived: true, description: "" }], TLS: [{ id: "2", name: "R", released: false, archived: false }] };
+  const unrel = planStatus("unrelease", data, ["AL", "TLS"], ["R"], { note: (s) => s });
+  assert.deepEqual(unrel.find((s) => s.key === "AL").request.body, { released: false, description: "Unreleased" });
+  assert.equal(unrel.find((s) => s.key === "TLS").skip, "not released");
+  const unarc = planStatus("unarchive", data, ["AL", "TLS"], ["R"], { note: (s) => s });
+  assert.deepEqual(unarc.find((s) => s.key === "AL").request.body, { archived: false, description: "Unarchived" });
+  assert.equal(unarc.find((s) => s.key === "TLS").skip, "not archived");
+  assert.throws(() => planStatus("delete", data, ["AL"], ["R"]));
+});
+
 test("planRename skips projects that already have the new name", () => {
   const data = { ...byKey, TLS: [...byKey.TLS, { id: "4", name: "Final", released: false, archived: false }] };
   const steps = planRename(data, keys, [{ from: "Train1", to: "final" }]);
   assert.equal(steps.find((s) => s.key === "TLS").skip, '"final" already exists');
   assert.equal(steps.find((s) => s.key === "AL").request.body.name, "final");
   assert.ok(!steps.some((s) => s.key === "CAS"));
+});
+
+test("planMerge merges per project and skips projects missing the target", () => {
+  const data = {
+    AL: [{ id: "1", name: "A" }, { id: "2", name: "B" }],
+    TLS: [{ id: "3", name: "A" }],
+    CAS: [{ id: "4", name: "B" }],
+  };
+  const steps = planMerge(data, ["AL", "TLS", "CAS"], "A", "B");
+  assert.deepEqual(steps.find((s) => s.key === "AL"), { key: "AL", text: "AL: A → B", removes: "1", request: { method: "PUT", path: "/rest/api/3/version/1/mergeto/2" } });
+  assert.equal(steps.find((s) => s.key === "TLS").skip, 'no "B" in this project');
+  assert.ok(!steps.some((s) => s.key === "CAS"), "nothing to merge where A doesn't exist");
 });
 
 test("versionIndex groups names across projects in natural order", () => {

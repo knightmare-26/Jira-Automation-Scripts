@@ -198,3 +198,4 @@ progress::-moz-progress-bar { background: var(--brand); }
 .filter-list input { width: auto; margin: 0; }
 .filter-list li.affected { border-color: var(--brand); }
 details > summary { cursor: pointer; color: var(--muted); margin: .25rem 0 .5rem; }
+.merge-row { grid-template-columns: 1fr auto 1fr; }
