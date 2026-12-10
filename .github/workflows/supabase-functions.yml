@@ -37,12 +37,14 @@ jobs:
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
           ALLOWED_ORIGINS: ${{ vars.ALLOWED_ORIGINS }}
         run: |
+          PROJECT_REF="${PROJECT_REF%/}"; PROJECT_REF="${PROJECT_REF##*/}"   # also accept a dashboard URL
+          echo "PROJECT_REF=$PROJECT_REF" >> "$GITHUB_ENV"
           test -n "$SUPABASE_ACCESS_TOKEN" && test -n "$PROJECT_REF" || { echo "::error::SUPABASE_ACCESS_TOKEN secret and SUPABASE_PROJECT_REF variable are required"; exit 1; }
           test -n "$ENCRYPTION_KEY" || { echo "::error::ENCRYPTION_KEY secret is required"; exit 1; }
           args=("ENCRYPTION_KEY=$ENCRYPTION_KEY")
           [ -n "$ALLOWED_ORIGINS" ] && args+=("ALLOWED_ORIGINS=$ALLOWED_ORIGINS")
-          supabase secrets set --project-ref "$PROJECT_REF" "${args[@]}" > /dev/null
+          supabase secrets set --yes --project-ref "$PROJECT_REF" "${args[@]}" > /dev/null
           echo "Secrets set."
 
       - name: Deploy jira-proxy
-        run: supabase functions deploy jira-proxy --project-ref "$PROJECT_REF" --no-verify-jwt
+        run: supabase functions deploy jira-proxy --yes --project-ref "$PROJECT_REF" --no-verify-jwt
