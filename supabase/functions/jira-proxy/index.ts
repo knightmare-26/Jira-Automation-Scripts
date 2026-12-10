@@ -42,11 +42,21 @@ function corsHeaders(origin: string | null): Record<string, string> {
   };
 }
 
+// A JWT can't change, so its user is cached briefly per instance: saves a round trip to the auth
+// server on every Jira call. (A revoked session keeps working here for at most USER_TTL_MS.)
+const USER_TTL_MS = 60_000;
+const userCache = new Map<string, { user: any; exp: number }>();
+
 async function currentUser(req: Request) {
   const jwt = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
   if (!jwt || jwt === ANON_KEY) return null;
+  const hit = userCache.get(jwt);
+  if (hit && hit.exp > Date.now()) return hit.user;
   const { data, error } = await admin.auth.getUser(jwt);
-  return error ? null : data.user;
+  if (error) return null;
+  if (userCache.size > 1000) userCache.clear();
+  userCache.set(jwt, { user: data.user, exp: Date.now() + USER_TTL_MS });
+  return data.user;
 }
 
 async function requireUser(req: Request) {
@@ -145,19 +155,19 @@ async function saveCredentials(req: Request, body: any) {
   return { ok: true };
 }
 
-async function jira(req: Request, body: any) {
-  const method = checkRequest(body.method, body.path);
-  let base: string, email: string, token: string;
+type JiraCreds = { base: string; email: string; token: string };
+type JiraRequest = { method?: string; path: string; query?: Record<string, unknown>; body?: unknown };
 
+// Whose Jira to call: the typed-in creds (guests, testing settings) or the user's saved ones.
+async function resolveCreds(req: Request, body: any): Promise<JiraCreds> {
+  let base: string, email: string, token: string;
   if (body.creds) {
-    // Guest mode, or testing settings before saving them.
     base = normaliseBaseUrl(body.creds.base_url, HOST_SUFFIXES);
     email = String(body.creds.email || "").trim();
     token = String(body.creds.token || "").trim();
     if (!token && body.creds.use_saved_token) {
       const user = await requireUser(req);
-      const row = await savedCredentials(user.id);
-      token = row?.token || "";
+      token = (await savedCredentials(user.id))?.token || "";
     }
   } else {
     const user = await requireUser(req);
@@ -168,18 +178,23 @@ async function jira(req: Request, body: any) {
     token = row.token;
   }
   if (!email || !token) throw new HttpError(400, "Jira email and API token are required.");
+  return { base, email, token };
+}
 
+// One Jira request. Never throws for Jira-side problems: returns { status, ok, data }.
+async function callJira(c: JiraCreds, r: JiraRequest) {
+  const method = checkRequest(r.method, r.path);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), JIRA_TIMEOUT_MS);
   try {
-    const res = await fetch(buildJiraUrl(base, body.path, body.query), {
+    const res = await fetch(buildJiraUrl(c.base, r.path, r.query), {
       method,
       headers: {
-        Authorization: "Basic " + btoa(`${email}:${token}`),
+        Authorization: "Basic " + btoa(`${c.email}:${c.token}`),
         Accept: "application/json",
         "Content-Type": "application/json",
       },
-      body: method === "GET" ? undefined : JSON.stringify(body.body ?? {}),
+      body: method === "GET" ? undefined : JSON.stringify(r.body ?? {}),
       signal: controller.signal,
     });
     const text = await res.text();
@@ -191,11 +206,37 @@ async function jira(req: Request, body: any) {
     }
     return { status: res.status, ok: res.ok, data };
   } catch (e) {
-    if ((e as Error).name === "AbortError") throw new HttpError(504, "Jira didn't answer in time.");
-    throw new HttpError(502, "Couldn't reach Jira.");
+    const timeout = (e as Error).name === "AbortError";
+    return { status: timeout ? 504 : 502, ok: false, data: { message: timeout ? "Jira didn't answer in time." : "Couldn't reach Jira." } };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function jira(req: Request, body: any) {
+  checkRequest(body.method, body.path);
+  return callJira(await resolveCreds(req, body), body);
+}
+
+// Several Jira requests in one call, run a few at a time: loading 20 projects' versions is one
+// round trip from the browser instead of 20. Results come back in request order.
+const BATCH_MAX = 50;
+const BATCH_CONCURRENCY = 6;
+async function jiraBatch(req: Request, body: any) {
+  const requests: JiraRequest[] = Array.isArray(body.requests) ? body.requests : [];
+  if (!requests.length || requests.length > BATCH_MAX) throw new HttpError(400, `Send 1–${BATCH_MAX} requests.`);
+  for (const r of requests) checkRequest(r.method, r.path); // reject the whole batch before calling Jira
+  const creds = await resolveCreds(req, body);
+  const results = new Array(requests.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < requests.length) {
+      const i = next++;
+      results[i] = await callJira(creds, requests[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(BATCH_CONCURRENCY, requests.length) }, worker));
+  return { results };
 }
 
 // ---------------------------------------------------------------- router
@@ -228,6 +269,8 @@ Deno.serve(async (req) => {
         return reply(200, await saveCredentials(req, body));
       case "jira":
         return reply(200, await jira(req, body));
+      case "jira_batch":
+        return reply(200, await jiraBatch(req, body));
       default:
         return reply(400, { error: "Unknown action" });
     }

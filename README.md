@@ -60,8 +60,25 @@ node --test tests/*.test.mjs && node tests/e2e.mjs && node tests/e2e-auth.mjs
 - `tests/jql.test.mjs` covers filter JQL rewriting (`=`, `!=`, `in`, `not in`, quoting, no partial matches).
 - `tests/fernet.test.mjs` checks token encryption against Python's `cryptography`, and that unreadable tokens count as not saved.
 - `tests/proxy.test.mjs` checks the proxy only reaches `https://*.atlassian.net` and the endpoints the app uses.
-- `tests/e2e.mjs` and `tests/e2e-auth.mjs` drive the site in Chromium against a mocked Supabase and Jira: the guest flow, the signed-in flow, and the "waking up the database" banner.
+- `tests/plan.test.mjs` checks what each batch action will do (and skip) before it runs.
+- `tests/e2e.mjs` and `tests/e2e-auth.mjs` drive the site in Chromium against a mocked Supabase and Jira: the guest flow (with a count of server round trips), the signed-in flow, and the paused-database banner (shown only when the database is really down).
 
-## Free-tier note
+## How it stays fast
 
-Free Supabase projects pause after a week without activity. The site shows a "waking up" banner and retries, but a paused project must be restored. Issue #5 tracks a scheduled keep-alive workflow like Shif1up's.
+- **One round trip per action.** The Edge Function's `jira_batch` action runs up to 50 Jira requests (6 at a time) per call, so loading 30 projects' versions is one request from the browser, not 30.
+- **Show the cache, refresh behind it.** Versions are kept in memory for a minute and your Jira project list in `localStorage`; pages draw at once from those and refresh in the background.
+- **Writes plan against fresh data.** Before any create/release/archive/rename, the app re-reads the selected projects (one batch), shows the full plan with what will be skipped, and only then changes Jira. Jira's replies update the cache, so nothing reloads afterwards.
+
+Code map: `web/js/api.js` (Supabase + the function), `web/js/jira.js` (batching and caches), `web/js/plan.js` (pure "what will change" builders, unit-tested), `web/js/ui.js` (DOM helpers, dialogs, toasts), `web/js/app.js` (pages).
+
+## Free-tier note: keep-alive
+
+Free Supabase projects pause after a week without activity. The **Keep Supabase awake** workflow (`.github/workflows/supabase-keepalive.yml`) runs every 3 days:
+
+1. It asks the Supabase Management API for the project's status and calls **restore only if the project is paused** (`INACTIVE`). A healthy project is left alone.
+2. It makes one small database read through the Edge Function's `health` action, so the project doesn't count as idle.
+3. It re-enables its own schedule, which GitHub otherwise turns off after 60 days without commits.
+
+It uses the `SUPABASE_ACCESS_TOKEN` secret and the `SUPABASE_PROJECT_REF`, `SUPABASE_URL` and `SUPABASE_ANON_KEY` variables you already set. Run it by hand from the Actions tab to wake the project right away.
+
+In the site, a failed request only shows the "database isn't answering" banner if the health check confirms the database is down; otherwise you get an ordinary error message.

@@ -2,7 +2,7 @@
 
 export const ALLOWED_METHODS = new Set(["GET", "POST", "PUT"]);
 // Only the Jira endpoints the app uses: the proxy must not be a general-purpose relay.
-const ALLOWED_PATH = /^\/rest\/api\/3\/(project|project\/search|project\/[A-Za-z0-9_~-]+\/versions|version|version\/\d+|filter\/search|filter\/\d+|myself)$/;
+const ALLOWED_PATH = /^\/rest\/api\/3\/(project|project\/search|project\/[A-Za-z0-9_~-]+\/versions|version|version\/\d+|filter\/search|filter\/my|filter\/\d+|myself)$/;
 
 /**
  * Normalise a Jira base URL to "https://host". Throws on anything that isn't https on an allowed

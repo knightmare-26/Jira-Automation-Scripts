@@ -28,14 +28,15 @@ const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const USER = { id: "11111111-1111-1111-1111-111111111111", email: "eli@example.com", aud: "authenticated", role: "authenticated" };
 const JWT = `${b64u({ alg: "HS256", typ: "JWT" })}.${b64u({ sub: USER.id, email: USER.email, role: "authenticated", aud: "authenticated", exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
 const db = { settings: { managed_projects: ["AL"], shortcuts: { Mobile: { projects: ["AL"], versions: [] } } } };
-let failNextCredentials = 1; // first credentials_get: database "asleep"
+let asleep = true; // the database starts paused; it "wakes" after the first health check
+let failNextBatch = 0;
 const seen = [];
 
 const browser = await chromium.launch();
 const page = await browser.newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
-page.on("dialog", async (d) => d.type() === "prompt" ? d.accept("Release team") : d.accept());
+page.on("dialog", (d) => { errors.push(`native ${d.type()} dialog`); d.accept(); });
 const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "*" };
 const json = (route, status, body) => route.fulfill({ status, headers: cors, contentType: "application/json", body: JSON.stringify(body) });
 
@@ -52,14 +53,23 @@ await page.route("https://mock.supabase.test/**", async (route) => {
       return json(route, 200, { session: { access_token: JWT, refresh_token: "r1" } });
     }
     assert.equal(auth, `Bearer ${JWT}`, `${body.action} must carry the user's login`);
+    if (body.action === "health") {
+      if (asleep) { asleep = false; return route.fulfill({ status: 503, headers: cors, body: "upstream unavailable" }); }
+      return json(route, 200, { ok: true, database: "ready" });
+    }
     if (body.action === "credentials_get") {
-      if (failNextCredentials-- > 0) return route.fulfill({ status: 503, headers: cors, body: "upstream unavailable" });
+      if (asleep) return route.fulfill({ status: 503, headers: cors, body: "upstream unavailable" });
       return json(route, 200, { base_url: "https://acme.atlassian.net", email: USER.email, has_token: true });
     }
     if (body.action === "jira") {
       assert.equal(body.creds, undefined, "logged-in Jira calls must use the saved token");
       if (body.path === "/rest/api/3/project/search") return json(route, 200, { status: 200, ok: true, data: { values: [{ key: "AL", name: "Alpha" }, { key: "TLS", name: "Tools" }], isLast: true } });
       return json(route, 200, { status: 200, ok: true, data: [] });
+    }
+    if (body.action === "jira_batch") {
+      assert.equal(body.creds, undefined, "logged-in Jira calls must use the saved token");
+      if (failNextBatch-- > 0) return route.fulfill({ status: 504, headers: cors, body: "gateway timeout" });
+      return json(route, 200, { results: body.requests.map(() => ({ status: 200, ok: true, data: [{ id: "1", name: "R1", released: false, archived: false }] })) });
     }
   }
   if (url.pathname === "/auth/v1/user") return json(route, 200, USER);
@@ -90,25 +100,39 @@ try {
   await page.getByLabel("Password").fill("pw12345678");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 
-  await page.getByText(/Waking up the database/).waitFor();          // first try: DB asleep
+  await page.getByText(/The database isn't answering/).waitFor();          // first try: DB asleep
   await page.getByRole("button", { name: "Retry now" }).click();
   await page.getByText("Signed in as").waitFor();
   assert.ok(await page.locator("#banner").isHidden(), "banner goes away once the DB answers");
   await page.locator(".shortcut", { hasText: "Mobile" }).waitFor();      // saved shortcut shown
 
   // Saved workspace is AL only; add TLS and check it's written to user_settings.
-  await page.goto(BASE + "#/projects/manage");
+  await page.goto(BASE + "#/workspace");
   await page.locator("label.check", { hasText: "TLS" }).click();
   await page.getByRole("button", { name: "Add 1 project" }).click();
-  await page.getByText("Select projects").first().waitFor();
+  await page.getByText("In your workspace (2)").waitFor();
   assert.deepEqual(db.settings.managed_projects, ["AL", "TLS"]);
 
-  // Save a shortcut.
-  await page.goto(BASE + "#/projects");
-  await page.locator("label.check", { hasText: "TLS" }).click();
-  await page.getByRole("button", { name: "＋ Save" }).click();
+  // A slow/failed request while the database is healthy is an ordinary error, not "waking up".
+  failNextBatch = 1;
+  await page.goto(BASE + "#/versions");
+  await page.getByRole("button", { name: "Choose projects" }).first().click();
+  await page.getByRole("dialog").locator("label.check", { hasText: "TLS" }).click();
+  await page.getByRole("button", { name: "Use these projects" }).click();
+  await page.getByText(/Couldn't load versions for TLS/).waitFor();
+  assert.ok(await page.locator("#banner").isHidden(), "no waking banner when the database is up");
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await page.getByRole("tab", { name: "Release & archive" }).click();
+  await page.locator(".version-row", { hasText: "R1" }).waitFor();
+
+  // Save the selection.
+  await page.getByRole("button", { name: "Save selection" }).click();
+  await page.getByRole("dialog", { name: "Save this selection" }).getByLabel("Name").fill("Release team");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
   await page.locator(".shortcut", { hasText: "Release team" }).waitFor();
   assert.deepEqual(db.settings.shortcuts["Release team"].projects, ["TLS"]);
+  await page.locator(".shortcut", { hasText: "Mobile" }).click();
+  await page.locator(".project-bar .chip", { hasText: "AL" }).waitFor();
 
   // Refresh: still signed in (session kept by supabase-js).
   await page.reload();
