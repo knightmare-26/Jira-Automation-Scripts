@@ -14,7 +14,7 @@ const server = http.createServer((req, res) => {
   let p = decodeURIComponent(new URL(req.url, "http://x").pathname);
   if (p === "/js/config.js") {
     res.writeHead(200, { "Content-Type": "text/javascript" });
-    return res.end('export default { SUPABASE_URL: "https://mock.supabase.test", SUPABASE_ANON_KEY: "anon" };');
+    return res.end('export default { SUPABASE_URL: "https://mock.supabase.co", SUPABASE_ANON_KEY: "anon" };');
   }
   if (p.endsWith("/")) p += "index.html";
   const file = path.join(WEB, p);
@@ -86,7 +86,7 @@ page.on("pageerror", (e) => errors.push(e.message + " " + (e.stack || "")));
 page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
 page.on("dialog", (d) => { errors.push(`native ${d.type()} dialog`); d.accept(); });
 let roundTrips = 0;
-await page.route("https://mock.supabase.test/**", async (route) => {
+await page.route("https://mock.supabase.co/**", async (route) => {
   const req = route.request();
   if (req.method() === "OPTIONS") return route.fulfill({ status: 200, headers: { "access-control-allow-origin": "*", "access-control-allow-headers": "*" } });
   const url = new URL(req.url());

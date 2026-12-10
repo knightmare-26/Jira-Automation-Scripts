@@ -75,7 +75,7 @@ export function planRename(byKey, keys, renames, { note = (s) => s } = {}) {
 }
 
 /**
- * Merge `from` into `to` in each project: Jira moves every issue's fix version to `to` and deletes
+ * Merge `from` into `to` in each project (unreleased or released versions only, never archived): Jira moves every issue's fix version to `to` and deletes
  * `from`. Projects without `from` are left out; without `to`, skipped.
  */
 export function planMerge(byKey, keys, from, to) {
@@ -86,7 +86,9 @@ export function planMerge(byKey, keys, from, to) {
     if (!src) continue;
     const dst = list.find((v) => v.name === to);
     const text = `${key}: ${from} → ${to}`;
-    if (!dst) steps.push({ key, text, skip: `no "${to}" in this project` });
+    if (src.archived) steps.push({ key, text, skip: `"${from}" is archived` });
+    else if (!dst) steps.push({ key, text, skip: `no "${to}" in this project` });
+    else if (dst.archived) steps.push({ key, text, skip: `"${to}" is archived` });
     else if (dst.id === src.id) steps.push({ key, text, skip: "same version" });
     else steps.push({ key, text, removes: src.id, request: { method: "PUT", path: `/rest/api/3/version/${src.id}/mergeto/${dst.id}` } });
   }

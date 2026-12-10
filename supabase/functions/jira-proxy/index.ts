@@ -11,7 +11,7 @@
 // Optional: ALLOWED_ORIGINS (comma-separated, e.g. https://you.github.io), JIRA_HOST_SUFFIXES.
 // SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { createClient } from "npm:@supabase/supabase-js@2.120.0"; // same version as web/vendor
 import { decryptStoredToken, fernetEncrypt } from "./fernet.js";
 import { buildJiraUrl, checkRequest, normaliseBaseUrl } from "./jira.js";
 
@@ -47,6 +47,16 @@ function corsHeaders(origin: string | null): Record<string, string> {
 const USER_TTL_MS = 60_000;
 const userCache = new Map<string, { user: any; exp: number }>();
 
+// The token's own expiry (ms). It was just verified by getUser, so reading the claim is safe.
+function jwtExpiry(jwt: string) {
+  try {
+    const payload = JSON.parse(atob(jwt.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    return typeof payload.exp === "number" ? payload.exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
 async function currentUser(req: Request) {
   const jwt = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
   if (!jwt || jwt === ANON_KEY) return null;
@@ -55,7 +65,7 @@ async function currentUser(req: Request) {
   const { data, error } = await admin.auth.getUser(jwt);
   if (error) return null;
   if (userCache.size > 1000) userCache.clear();
-  userCache.set(jwt, { user: data.user, exp: Date.now() + USER_TTL_MS });
+  userCache.set(jwt, { user: data.user, exp: Math.min(Date.now() + USER_TTL_MS, jwtExpiry(jwt)) });
   return data.user;
 }
 
@@ -72,10 +82,40 @@ async function health() {
   return { ok: !error, database: error ? "unavailable" : "ready" };
 }
 
+// Failed sign-ins per account, per function instance: slows down password guessing against one
+// account. Best effort (instances don't share it), on top of Supabase Auth's own limits.
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_LOCK_MS = 15 * 60_000;
+const loginFailures = new Map<string, { count: number; until: number }>();
+
+function checkLoginAllowed(id: string) {
+  const f = loginFailures.get(id);
+  if (f && f.count >= LOGIN_MAX_FAILURES && f.until > Date.now()) {
+    throw new HttpError(429, "Too many failed sign-ins. Try again in 15 minutes.");
+  }
+}
+function noteLoginFailure(id: string) {
+  const f = loginFailures.get(id);
+  const fresh = !f || f.until <= Date.now();
+  if (loginFailures.size > 5000) loginFailures.clear();
+  loginFailures.set(id, { count: fresh ? 1 : f!.count + 1, until: Date.now() + LOGIN_LOCK_MS });
+}
+
 async function login(body: any) {
   const identifier = String(body.identifier || "").trim();
   const password = String(body.password || "");
   if (!identifier || !password) throw new HttpError(400, "Enter your username (or email) and password.");
+  const throttleKey = identifier.toLowerCase();
+  checkLoginAllowed(throttleKey);
+  try {
+    return await loginOnce(identifier, password);
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 401) noteLoginFailure(throttleKey);
+    throw e;
+  }
+}
+
+async function loginOnce(identifier: string, password: string) {
   let email = identifier;
   if (!identifier.includes("@")) {
     const { data } = await admin.from("profiles").select("email").eq("username", identifier).maybeSingle();
@@ -87,6 +127,7 @@ async function login(body: any) {
     if (error && /confirm/i.test(error.message)) throw new HttpError(401, "Please confirm your email address first (check your inbox).");
     throw new HttpError(401, "Wrong username or password.");
   }
+  loginFailures.delete(identifier.toLowerCase());
   return { session: { access_token: data.session.access_token, refresh_token: data.session.refresh_token } };
 }
 
