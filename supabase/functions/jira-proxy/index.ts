@@ -7,7 +7,7 @@
 //  - Login by username or email, sign-up, and saving credentials (Fernet-encrypted).
 //
 // Secrets (supabase secrets set …): ENCRYPTION_KEY (a Fernet key; required). Tokens it can't
-// decrypt (e.g. saved by the old Streamlit app) count as not saved, so users enter them again.
+// decrypt (e.g. saved under an older key) count as not saved, so users enter them again.
 // Optional: ALLOWED_ORIGINS (comma-separated, e.g. https://you.github.io), JIRA_HOST_SUFFIXES.
 // SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 

@@ -1,6 +1,0 @@
-streamlit
-pandas
-requests
-pyyaml
-supabase
-cryptography

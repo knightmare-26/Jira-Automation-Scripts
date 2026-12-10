@@ -1,5 +1,5 @@
-// Fernet (https://github.com/fernet/spec) with WebCrypto, so tokens encrypted by the old
-// Streamlit app (Python `cryptography.fernet`) still decrypt, and new ones stay readable by it.
+// Fernet (https://github.com/fernet/spec) with WebCrypto, compatible with Python's
+// `cryptography.fernet`: keys made with Fernet.generate_key() work as they are.
 // Plain JS so it runs in Supabase Edge Functions (Deno) and in Node for the tests.
 
 const enc = new TextEncoder();
@@ -57,7 +57,7 @@ export async function fernetDecrypt(keyB64, token) {
 
 /**
  * The saved token, or null when it can't be read with this key (for example a token saved by the
- * old Streamlit app under a different key). Null means "no usable token": the user enters it again.
+ * an older app under a different key). Null means "no usable token": the user enters it again.
  */
 export async function decryptStoredToken(keyB64, stored) {
   if (!stored || !keyB64) return null;
