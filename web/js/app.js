@@ -197,7 +197,7 @@ async function ensureProjects({ refresh = false } = {}) {
 function renderSetupNeeded() {
   put(app(),
     h("main", { class: "center card narrow" },
-      h("h1", {}, "🎯 Jira Version Manager"),
+      h("h1", {}, "Jira Version Manager"),
       notice("error", "This site isn't connected to Supabase yet."),
       h("p", {}, "Set the repository variables SUPABASE_URL and SUPABASE_ANON_KEY (Settings → Secrets and variables → Actions → Variables) and re-run the Pages workflow. For local testing, copy web/js/config.example.js to web/js/config.js."),
     ),
@@ -231,24 +231,39 @@ function renderLanding() {
   put(app(),
     h("main", { class: "landing" },
       h("header", { class: "hero" },
-        h("h1", {}, "🎯 Jira Version Manager"),
-        h("p", { class: "lead" }, "Create, release, archive and rename fix versions across many Jira projects at once, and update the filters that use them."),
+        h("p", { class: "wordmark" }, routeGlyph(), "Jira Version Manager"),
+        h("h1", {}, "One release train, every project it stops at."),
+        h("p", { class: "lead" }, "Create, release, archive, rename and merge fix versions across all the Jira projects that ship together. You see every change before it reaches Jira."),
         h("div", { class: "cta" },
           h("button", { class: "btn btn-primary btn-lg", onclick: () => renderAuth("signin") }, "Sign in"),
           h("button", { class: "btn btn-lg", onclick: () => renderAuth("signup") }, "Create an account"),
-          h("button", { class: "btn btn-ghost btn-lg", onclick: enterGuest }, "Try as a guest"),
+          h("button", { class: "btn btn-ghost btn-lg", onclick: enterGuest }, "Try without an account"),
         ),
-        h("p", { class: "muted small" }, "Guest mode keeps your settings in this browser only; your API token is forgotten when you close the tab."),
+        h("p", { class: "muted small" }, "Without an account, settings stay in this browser and your Jira token is forgotten when you close the tab."),
       ),
-      h("section", { class: "grid-3" },
-        h("div", { class: "card" }, h("h2", {}, "🚀 Batch actions"), h("p", {}, "Create, release, archive and rename versions in every selected project, with a preview before anything changes.")),
-        h("div", { class: "card" }, h("h2", {}, "📌 Saved selections"), h("p", {}, "Keep the projects you work on and switch between groups of them in one click.")),
-        h("div", { class: "card" }, h("h2", {}, "🔍 Filters follow"), h("p", {}, "After a rename, swap the old version for the new one in your saved filters' JQL.")),
+      sampleTimetable(),
+      h("section", { class: "facts" },
+        h("div", {}, h("h2", {}, "Preview first"), h("p", {}, "Every batch shows what will change and what will be skipped. Nothing is sent to Jira until you confirm.")),
+        h("div", {}, h("h2", {}, "Saved selections"), h("p", {}, "Keep the groups of projects you release together and switch between them in one click.")),
+        h("div", {}, h("h2", {}, "Filters follow"), h("p", {}, "After a rename or merge, swap the old version for the new one in your saved filters.")),
       ),
-      h("p", { class: "muted small center-text" }, "Your Jira token is encrypted on the server and never sent back to the browser."),
+      h("p", { class: "muted small" }, "Your Jira token is encrypted on the server and never sent back to the browser."),
     ),
   );
 }
+
+// The landing page's picture: the real thing the app shows, with made-up data.
+function sampleTimetable() {
+  const projects = ["APP", "WEB", "API", "OPS", "DATA"];
+  const trains = [["2026Train4", [1, 1, 1, 1, 1]], ["2026Train5", [1, 1, 1, 0, 1]], ["2026Train6", [1, 0, 1, 0, 0]]];
+  return h("figure", { class: "sample", "aria-label": "Example: three versions across five projects" },
+    timetable(projects, trains.map(([name, stops]) => ({ name, keys: projects.filter((_, i) => stops[i]) })), { sample: true }),
+    h("figcaption", { class: "muted small" }, "Each row is a version; a dot means the project has it."),
+  );
+}
+
+// A short piece of route line, used as the logo.
+const routeGlyph = () => h("span", { class: "glyph", "aria-hidden": "true" }, h("i"), h("i"), h("i"));
 
 function renderAuth(mode) {
   const msg = h("div");
@@ -299,10 +314,10 @@ function renderAuth(mode) {
 // ====================================================================== app shell
 
 const NAV = [
-  ["#/versions", "🚀 Versions"],
-  ["#/filters", "🔍 Filters"],
-  ["#/workspace", "📂 Workspace"],
-  ["#/config", "⚙️ Jira connection"],
+  ["#/versions", "Versions"],
+  ["#/filters", "Filters"],
+  ["#/workspace", "Workspace"],
+  ["#/config", "Jira connection"],
 ];
 
 function shell(...content) {
@@ -316,7 +331,8 @@ function shell(...content) {
   );
   const who = state.guest
     ? h("div", { class: "who" },
-        h("div", {}, h("strong", {}, "Guest mode"), h("span", { class: "muted small" }, " · this browser only")),
+        h("div", {}, h("strong", {}, "No account")),
+        h("p", { class: "small faint" }, "Settings stay in this browser."),
         h("div", { class: "row tight" },
           h("button", { class: "btn btn-primary btn-sm", onclick: () => { localStorage.removeItem("jvm:mode"); resetState(); renderAuth("signup"); } }, "Sign up to save"),
           h("button", { class: "btn btn-ghost btn-sm", onclick: () => { state.api.clearGuest(); resetState(); renderLanding(); } }, "Leave & clear"),
@@ -328,7 +344,7 @@ function shell(...content) {
   put(app(),
     h("div", { class: "layout" },
       h("aside", { class: "sidebar" },
-        h("a", { href: "#/versions", class: "brand" }, "🎯 Jira Version Manager"),
+        h("a", { href: "#/versions", class: "brand" }, routeGlyph(), "Version Manager"),
         who,
         nav,
         state.connected ? savedSelections() : null,
@@ -637,18 +653,45 @@ async function pickProjects() {
   route();
 }
 
+// The selected projects, drawn as stations on one line: the batch actions stop at each of them.
 function projectBar(keys) {
-  return h("div", { class: "project-bar" },
-    h("div", { class: "chips" },
-      keys.length
-        ? keys.map((k) => h("span", { class: "chip", title: projectName(k) }, k))
-        : h("span", { class: "muted" }, "No projects selected"),
-    ),
-    h("div", { class: "row tight" },
+  return h("div", { class: "route-bar" },
+    keys.length
+      ? h("ol", { class: "route", "aria-label": "Selected projects" },
+          keys.map((k) => h("li", { class: "station", title: projectName(k) }, h("span", { class: "stop", "aria-hidden": "true" }), h("span", { class: "station-key" }, k))))
+      : h("p", { class: "muted" }, "No projects selected."),
+    h("div", { class: "route-actions" },
       h("button", { class: "btn btn-sm", onclick: pickProjects }, keys.length ? "Change projects" : "Choose projects"),
       !state.guest && keys.length ? h("button", { class: "btn btn-sm btn-ghost", onclick: saveShortcut }, "Save selection") : null,
     ),
   );
+}
+
+/**
+ * Versions × projects grid. rows: [{ name, keys }]. With onToggle, each row is a checkbox.
+ */
+function timetable(projects, rows, { picked, onToggle, sample = false } = {}) {
+  const grid = h("div", { class: `timetable ${sample ? "is-sample" : ""}`, role: sample ? null : "group" });
+  grid.style.setProperty("--cols", projects.length);
+  grid.append(h("div", { class: "tt-head", "aria-hidden": "true" },
+    h("span", {}), h("span", { class: "tt-name" }, "Version"),
+    projects.map((k) => h("span", { class: "tt-col", title: projectName(k) || k }, k))));
+  for (const r of rows) {
+    const where = r.keys.length === projects.length ? `all ${projects.length} projects` : r.keys.join(", ");
+    const on = projects.map((k) => r.keys.includes(k));
+    // the line joins neighbouring stops only
+    const cells = projects.map((k, i) => h("span", {
+      class: ["tt-cell", on[i] && "on", on[i] && on[i - 1] && "join-l", on[i] && on[i + 1] && "join-r"].filter(Boolean).join(" "),
+      title: on[i] ? `${k} has ${r.name}` : `Not in ${k}`,
+    }));
+    grid.append(onToggle
+      ? h("label", { class: "version-row tt-row" },
+          h("input", { type: "checkbox", name: "version", value: r.name, checked: picked.has(r.name), onchange: (e) => onToggle(r.name, e.target.checked) }),
+          h("span", { class: "version-name" }, r.name, h("span", { class: "sr-only" }, ` (${where})`)),
+          cells)
+      : h("div", { class: "tt-row" }, h("span", {}), h("span", { class: "version-name" }, r.name), cells));
+  }
+  return grid;
 }
 
 function pageVersions() {
@@ -667,7 +710,7 @@ function pageVersions() {
     return;
   }
 
-  const freshness = h("span", { class: "muted small" });
+  const freshness = h("div", { class: "freshness muted small" });
   const resultsHost = h("div");
   const problems = h("div");
   let errors = {};
@@ -684,8 +727,8 @@ function pageVersions() {
     const { byKey, missing, oldest } = state.jira.peekVersions(keys);
     const errs = Object.entries(errors);
     put(freshness,
-      loading ? h("span", { class: "spinner" }, "Loading versions…") : oldest ? `Versions loaded ${ago(oldest)} · ` : null,
-      !loading ? h("button", { class: "link", onclick: () => load(0) }, "Refresh") : null,
+      loading ? h("span", { class: "spinner" }, "Loading versions…") : oldest ? h("span", {}, `Updated ${ago(oldest)}`) : null,
+      !loading ? h("button", { class: "btn btn-sm btn-ghost", onclick: () => load(0) }, "Refresh") : null,
     );
     put(problems, errs.length ? notice("error", `Couldn't load versions for ${errs.map(([k, m]) => `${k} (${m})`).join("; ")}`) : null);
     tab.refresh(byKey, missing.length > 0 && loading);
@@ -852,16 +895,7 @@ function statusTab(keys, resultsHost) {
       loading && !rows.length
         ? h("p", { class: "muted spinner" }, "Loading versions…")
         : list.length
-          ? h("div", { class: "version-list" },
-              list.map((r) =>
-                h("label", { class: "version-row" },
-                  h("input", { type: "checkbox", name: "version", value: r.name, checked: s.picked.has(r.name), onchange: (e) => { e.target.checked ? s.picked.add(r.name) : s.picked.delete(r.name); sync(); } }),
-                  h("span", { class: "version-name" }, r.name),
-                  h("span", { class: "version-where", title: r.keys.join(", ") },
-                    r.keys.length === keys.length ? `all ${keys.length} projects` : `${r.keys.length}/${keys.length}: ${r.keys.join(", ")}`),
-                ),
-              ),
-            )
+          ? timetable(keys, list, { picked: s.picked, onToggle: (name, on) => { on ? s.picked.add(name) : s.picked.delete(name); sync(); } })
           : h("p", { class: "muted" }, rows.length ? "No match." : view.empty),
     );
     sync();
@@ -937,7 +971,7 @@ function mergeTab(keys, resultsHost) {
         sync();
         return h("div", { class: "notice notice-info" },
           `Saved filters may still mention "${from}". `,
-          h("a", { class: "btn btn-primary btn-sm", href: "#/filters" }, "Update filters →"));
+          h("a", { class: "btn btn-primary btn-sm", href: "#/filters" }, "Update filters"));
       },
     });
   });
@@ -1002,7 +1036,7 @@ function renameTab(keys, resultsHost) {
         draw();
         return h("div", { class: "notice notice-info" },
           "Saved filters still use the old names. ",
-          h("a", { class: "btn btn-primary btn-sm", href: "#/filters" }, "Update filters →"));
+          h("a", { class: "btn btn-primary btn-sm", href: "#/filters" }, "Update filters"));
       },
     });
   });
@@ -1073,7 +1107,7 @@ function pageFilters() {
         h("label", {},
           h("input", { type: "checkbox", disabled: !c, checked: c && !excluded.has(f.id), onchange: (e) => { e.target.checked ? excluded.delete(f.id) : excluded.add(f.id); drawList(); } }),
           h("strong", {}, f.name),
-          f.owner?.displayName ? h("span", { class: "muted small" }, ` · ${f.owner.displayName}`) : null,
+          f.owner?.displayName ? h("span", { class: "owner" }, f.owner.displayName) : null,
         ),
         h("code", { class: "jql" }, f.jql || ""),
       );

@@ -144,7 +144,7 @@ export function progressPanel(title, total) {
       if (counts.ok) parts.push(`${counts.ok} done`);
       if (counts.skip) parts.push(`${counts.skip} skipped`);
       if (counts.fail) parts.push(`${counts.fail} failed`);
-      summary.textContent = parts.join(" · ") || "Nothing to do.";
+      summary.textContent = parts.join(", ") || "Nothing to do.";
       summary.className = `results-summary ${counts.fail ? "has-fail" : "all-ok"}`;
       put(extra, after);
       return counts;

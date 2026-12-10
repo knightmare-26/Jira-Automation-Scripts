@@ -132,13 +132,13 @@ try {
   await page.locator(".shortcut", { hasText: "Release team" }).waitFor();
   assert.deepEqual(db.settings.shortcuts["Release team"].projects, ["TLS"]);
   await page.locator(".shortcut", { hasText: "Mobile" }).click();
-  await page.locator(".project-bar .chip", { hasText: "AL" }).waitFor();
+  await page.locator(".route .station", { hasText: "AL" }).waitFor();
 
   // Refresh: still signed in (session kept by supabase-js).
   await page.reload();
   await page.getByText("Signed in as").waitFor();
   await page.getByRole("button", { name: "Sign out" }).click();
-  await page.getByRole("button", { name: /Try as a guest/ }).waitFor();
+  await page.getByRole("button", { name: /Try without an account/ }).waitFor();
 
   // Email sign-in goes straight to Supabase Auth, not through the function.
   await page.getByRole("button", { name: /Sign in/ }).click();
